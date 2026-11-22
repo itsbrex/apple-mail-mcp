@@ -18,6 +18,23 @@ cd "$(git rev-parse --show-toplevel)"
 only="${1:-}"
 query="${SMOKE_QUERY:-the}"
 fail=0
+hinted=0
+
+# -1743 = macOS refused the Apple event before Mail ever saw it. It is a
+# permission problem, never a code bug. The usual cause is a terminal app
+# that auto-updated while it stayed open: its running binary was moved
+# aside, its signature can no longer be checked, so every script it
+# spawns is refused until the app is restarted.
+hint_1743() {
+    if [[ "$hinted" == 0 && "$1" == *"(-1743)"* ]]; then
+        hinted=1
+        printf '%s\n' \
+            '  hint: macOS blocked this terminal from controlling Mail (-1743).' \
+            '        Quit and reopen the terminal app, rerun, click Allow if asked.' \
+            '        Still blocked? System Settings > Privacy & Security >' \
+            '        Automation > your terminal > turn on Mail.' >&2
+    fi
+}
 
 run() {
     # run <name> <jq-assertion> <cmd...>
@@ -27,6 +44,7 @@ run() {
     start=$(python3 -c 'import time;print(int(time.time()*1000))')
     if ! out="$("$@" 2>&1)"; then
         printf '✗ %-10s command failed\n%s\n' "$name" "$out" >&2
+        hint_1743 "$out"
         fail=1; return
     fi
     end=$(python3 -c 'import time;print(int(time.time()*1000))')

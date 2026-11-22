@@ -38,6 +38,20 @@ with the one-line evidence, and a fix or a documented limitation.
    `-1700` type coercion (you passed a JS value where Mail expects an
    object); `-600`/`-609` Mail.app not running / no connection;
    hang → Mail.app has a modal dialog open.
+
+   `-1743` on every JXA call (old and new code alike) is macOS
+   refusing the Apple event — a permission problem, not a script bug.
+   See who was blamed:
+
+   ```bash
+   log show --last 5m --predicate 'subsystem == "com.apple.TCC" AND
+     eventMessage CONTAINS "kTCCServiceAppleEvents"' | tail -5
+   ```
+
+   A `responsible_path` outside an `.app` bundle with `unable to
+   compute designated requirement` means the terminal app auto-updated
+   while it stayed open: quit and reopen it. Otherwise enable Mail for
+   that app in System Settings > Privacy & Security > Automation.
 4. **Timeouts:** per-message property access is the usual cause
    (87x slower than `MailCore.batchFetch`). Check the builder output
    for `.sender()` / `.subject()` inside a loop.
