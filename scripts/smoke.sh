@@ -80,7 +80,9 @@ run mailboxes 'type=="array" and length>0 and .[0].name' \
     cli mailboxes --account "$account"
 run emails   'type=="array" and length>0 and .[0].id' \
     cli emails --account "$account" --limit 3
-run search   '(type=="array" and length>0) or (type=="object" and has("hint"))' \
+# Since 0.5.2 a stale index with no running writer wraps the hits as
+# {"result": [...], "note": "..."}; a fresh one returns the bare array.
+run search   '(type=="array" and length>0) or (type=="object" and (has("hint") or (.result|type=="array" and length>0)))' \
     cli search "$query" --limit 3
 
 # read: fetch an *indexed* message (first hit of `search`, which only
@@ -91,7 +93,8 @@ run search   '(type=="array" and length>0) or (type=="object" and has("hint"))' 
 # behaviour, but a misleading number for a smoke timing.
 if [[ -z "$only" || "$only" == "read" ]]; then
     hit="$(cli search "$query" --account "$account" --limit 1 \
-        | jq -r 'if type=="array" and length>0 then "\(.[0].id) \(.[0].mailbox)" else empty end')"
+        | jq -r '(if type=="object" then (.result // []) else . end)
+            | if type=="array" and length>0 then "\(.[0].id) \(.[0].mailbox)" else empty end')"
     if [[ -n "$hit" ]]; then
         id="${hit%% *}"; mailbox="${hit#* }"
         run read 'has("subject") and has("content")' \
