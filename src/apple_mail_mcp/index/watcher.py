@@ -18,10 +18,11 @@ import re
 import sqlite3
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .disk import find_mail_directory, parse_emlx
+from .disk import EmlxParseError, find_mail_directory, parse_emlx
 from .schema import (
     CLEAR_PARSE_FAILURE_SQL,
     INSERT_EMAIL_SQL,
@@ -93,9 +94,7 @@ class IndexWatcher:
         self._pending_adds: dict[
             tuple[str, str, int], Path
         ] = {}  # (acc, mb, id) -> path
-        self._pending_deletes: set[tuple[str, str, int]] = (
-            set()
-        )  # (acc, mb, id)
+        self._pending_deletes: dict[tuple[str, str, int], Path] = {}
         self._pending_lock = threading.Lock()
 
         # Persistent connection for the watcher thread
@@ -213,10 +212,15 @@ class IndexWatcher:
 
                     if change_type == Change.added:
                         self._pending_adds[key] = path
-                        self._pending_deletes.discard(key)
+                        self._pending_deletes.pop(key, None)
                     elif change_type == Change.deleted:
-                        self._pending_deletes.add(key)
-                        self._pending_adds.pop(key, None)
+                        # A rename (NNN.partial.emlx → NNN.emlx) is a
+                        # delete and an add for the same key, in no
+                        # guaranteed order. A delete of a different
+                        # file must not cancel the add.
+                        if self._pending_adds.get(key, path) == path:
+                            self._pending_deletes[key] = path
+                            self._pending_adds.pop(key, None)
                     elif change_type == Change.modified:
                         # Treat as add (re-index)
                         self._pending_adds[key] = path
@@ -252,9 +256,18 @@ class IndexWatcher:
         """Process pending adds and deletes."""
         with self._pending_lock:
             adds = dict(self._pending_adds)
-            deletes = set(self._pending_deletes)
+            deletes = dict(self._pending_deletes)
             self._pending_adds.clear()
             self._pending_deletes.clear()
+
+        # The other half of a rename can land in an earlier or later
+        # batch. If the message still has a file under its other name,
+        # it was renamed, not deleted: re-read it instead.
+        for key, path in list(deletes.items()):
+            sibling = _sibling_emlx(path)
+            if sibling.is_file():
+                del deletes[key]
+                adds.setdefault(key, sibling)
 
         if not adds and not deletes:
             return
@@ -309,6 +322,32 @@ class IndexWatcher:
                         email = parse_emlx(path)
                         if email:
                             break
+                    except EmlxParseError as e:
+                        # parse_emlx wraps the exceptions it does not
+                        # handle itself (#125). A read error underneath
+                        # may be Mail.app still writing the file — retry
+                        # it like a bare OSError; any other cause is
+                        # final and goes to the DLQ.
+                        cause = e.cause
+                        last_error = cause
+                        if isinstance(cause, OSError):
+                            if attempt < MAX_FILE_RETRIES - 1:
+                                logger.debug(
+                                    "Retry %d for %s: %s",
+                                    attempt + 1,
+                                    path,
+                                    cause,
+                                )
+                                time.sleep(FILE_RETRY_DELAY_MS / 1000)
+                                continue
+                            logger.warning(
+                                "Failed to parse %s after retries: %s",
+                                path,
+                                cause,
+                            )
+                            break
+                        logger.warning("Error parsing %s: %s", path, cause)
+                        break
                     except OSError as e:
                         last_error = e
                         if attempt < MAX_FILE_RETRIES - 1:
@@ -401,6 +440,23 @@ class IndexWatcher:
             with contextlib.suppress(sqlite3.Error):
                 conn.rollback()
 
+        # The watcher is the sync for as long as it runs: record when
+        # it last applied a change, so `status` and search can tell a
+        # live index from one nobody is updating.
+        if added_count or deleted_count:
+            try:
+                conn.execute(
+                    """INSERT OR REPLACE INTO sync_state
+                       (account, mailbox, last_sync, message_count)
+                       VALUES ('_global', '_sync', ?, 0)""",
+                    (datetime.now().isoformat(),),
+                )
+                conn.commit()
+            except sqlite3.Error as e:
+                logger.warning("Could not record watcher sync time: %s", e)
+                with contextlib.suppress(sqlite3.Error):
+                    conn.rollback()
+
         # Notify callback
         if self.on_update and (added_count or deleted_count):
             try:
@@ -412,6 +468,18 @@ class IndexWatcher:
             logger.debug(
                 "Processed: +%d -%d emails", added_count, deleted_count
             )
+
+
+def _sibling_emlx(path: Path) -> Path:
+    """The same message's file under its other name.
+
+    Mail keeps a partially downloaded message as ``NNN.partial.emlx``
+    and renames it to ``NNN.emlx`` once the rest arrives.
+    """
+    name = path.name
+    if name.endswith(".partial.emlx"):
+        return path.with_name(name[: -len(".partial.emlx")] + ".emlx")
+    return path.with_name(name[: -len(".emlx")] + ".partial.emlx")
 
 
 def create_watcher(

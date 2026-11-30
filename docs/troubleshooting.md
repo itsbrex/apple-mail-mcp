@@ -38,9 +38,25 @@ Common issues and their solutions.
     Good: "quarterly budget"
     ```
 
-3. **Index is stale.** Check with `apple-mail-mcp status`. If the index is old, run `apple-mail-mcp rebuild` or start the server with `--watch` for real-time updates.
+3. **Index is stale.** Check with `apple-mail-mcp status`. If the index is old, run `apple-mail-mcp sync` or start the server with `--watch` for real-time updates. See [Index Not Updating](#index-not-updating) if it stays old.
 
 4. **Mailbox excluded.** By default, `Drafts` is excluded from indexing. Check `APPLE_MAIL_INDEX_EXCLUDE_MAILBOXES` (env) or `[index] exclude_mailboxes` in `~/.apple-mail-mcp/config.toml`.
+
+## Index Not Updating
+
+**Symptom:** New mail shows up in `get_emails()` but not in `search()`, and `apple-mail-mcp status` reports a `Last sync` that is hours or days old.
+
+`get_emails()` and `get_email()` read Mail's own data live. `search()` reads the index, which only moves when a process that can read `~/Library/Mail` syncs it. When the last sync is over an hour old and no server is watching, `search()` attaches a `note` with the last sync time to every answer.
+
+Run `apple-mail-mcp status` from your terminal and read the last lines:
+
+| `status` shows | Meaning | Fix |
+|----------------|---------|-----|
+| `Writer: none` and an old `Last sync` | No running server can sync. Each one either lacks Full Disk Access or runs without `--watch`. | Run `apple-mail-mcp sync` from a terminal with Full Disk Access, or grant Full Disk Access to the app that launches the server and restart it. |
+| `Writer: pid N` | Process N watches the Mail store and applies each change as Mail writes it. `Last sync` is the last change it applied, so it is old when no mail has arrived. | Nothing. If a message is still missing from search, stop process N and run `apple-mail-mcp sync`. |
+| `Mail store: not readable from this terminal` | This terminal lacks Full Disk Access, so `sync`, `index` and `rebuild` cannot run here. | Grant Full Disk Access to the terminal app and restart it. |
+
+A server started inside `tmux` or `screen` can lack the Full Disk Access its terminal window has, because macOS may attribute file access to the multiplexer's own server process. Run `apple-mail-mcp status` inside the multiplexer: if it reports the Mail store as not readable, grant Full Disk Access to the multiplexer binary and restart it, or run `apple-mail-mcp sync` on a schedule from a process that has access.
 
 ## Startup Timeout (v0.1.5 and earlier)
 
@@ -61,6 +77,36 @@ pipx upgrade apple-mail-mcp
 **Cause:** Attachment content and links are read from the raw `.emlx` file on disk, which is protected by macOS. Attachment *metadata* comes from the index, so listing works without Full Disk Access while reading the file does not. On macOS the file's `stat()` succeeds and only the read is refused, which is why the server reports it explicitly as a permission problem rather than a missing file.
 
 **Fix:** Grant Full Disk Access to the process that runs the server — the app that launches it (Claude Desktop, Claude Code), not your terminal — then restart the client. A plain "not found" message with no permission wording means the attachment genuinely isn't in that message.
+
+## Server Won't Start After `pip` or `pipx` Upgrade
+
+**Symptom:** The MCP client reports that the server closed the connection, and the server's stderr shows one of:
+
+```
+apple-mail-mcp cannot start: the fastmcp package in this environment is missing or incomplete
+```
+
+```
+ImportError: cannot import name 'FastMCP' from 'fastmcp' (unknown location)
+```
+
+**Cause:** `apple-mail-mcp` requires fastmcp 3.4.7 or newer. From fastmcp 3.3 the code ships in the `fastmcp-slim` distribution, which installs into the same `fastmcp/` directory that the `fastmcp` distribution owned up to 3.2. When `pip install -U` or `pipx upgrade` crosses that boundary in an existing environment, pip writes the `fastmcp-slim` files and then uninstalls the old `fastmcp`, deleting the files the two share. The environment keeps a `fastmcp/` directory without its `__init__.py`. `pip check` reports no problem, because both distributions are recorded as installed.
+
+Fresh installs, `uvx apple-mail-mcp` and `uv pip install -U` produce a complete environment.
+
+**Fix:** reinstall into a clean environment.
+
+```bash
+pipx reinstall apple-mail-mcp
+```
+
+For a plain `pip` environment, reinstall the package and its dependencies in place:
+
+```bash
+python -m pip install --force-reinstall apple-mail-mcp
+```
+
+Then restart the MCP client so it launches the server again.
 
 ## Index Rebuild After Upgrade
 

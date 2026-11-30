@@ -1864,3 +1864,309 @@ class TestPermissionSurfacing:
                 _read_external_attachment(emlx_path, 2, "img.png")
         finally:
             ext_file.chmod(0o600)
+
+
+class TestParseEmlxHostileHeaders:
+    """Headers that break the stdlib parsers must not escape parse_emlx (#125).
+
+    Two shapes seen in the wild: a raw non-ASCII byte where the timezone
+    sign of ``Date:`` belongs (pre-2010 mail migrated from other MTAs),
+    and a ``From:`` encoded-word carrying invalid base64. Both used to
+    raise straight through the sync loop and abort the whole reconcile.
+    """
+
+    PLIST = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<plist version="1.0"><dict>'
+        b"<key>flags</key><integer>0</integer>"
+        b"<key>date-received</key><real>1160347200</real>"
+        b"</dict></plist>\n"
+    )
+
+    def _write(self, tmp_path: Path, headers: bytes) -> Path:
+        msg = headers + b"Content-Type: text/plain; charset=us-ascii\n\nbody\n"
+        path = tmp_path / "4711.emlx"
+        path.write_bytes(f"{len(msg)}\n".encode() + msg + self.PLIST)
+        return path
+
+    def test_non_ascii_byte_in_date_no_longer_raises(self, tmp_path: Path):
+        """The #125 shape: a raw byte where the timezone sign belongs.
+
+        Under compat32 the header arrives as an ``email.header.Header``
+        and ``parsedate_to_datetime`` raised ``AttributeError`` on it.
+        Coerced to text the stdlib tolerates the junk timezone, so the
+        message parses with its wall-clock time.
+        """
+        from apple_mail_mcp.index.disk import parse_emlx
+
+        path = self._write(
+            tmp_path,
+            b"From: sender@example.com\n"
+            b"To: dest@example.com\n"
+            b"Subject: repro\n"
+            b"Date: Sun, 08 Oct 2006 23:34:16 \xef\xbf\xbd0100\n"
+            b"Message-ID: <repro-0001@example.com>\n",
+        )
+        parsed = parse_emlx(path)
+        assert parsed is not None
+        assert parsed.id == 4711
+        assert parsed.subject == "repro"
+        assert parsed.date_received.startswith("2006-10-08T23:34:16")
+        assert isinstance(parsed.date_sent, str)
+        assert parsed.date_sent.startswith("2006-10-08T23:34:16")
+
+    def test_unparseable_date_defers_to_plist_date_received(
+        self, tmp_path: Path
+    ):
+        """A Date: the stdlib rejects outright must not win over the plist.
+
+        Before: the raw text was kept, and the plist fallback could never
+        fire anyway because it read ``UTC`` off the ``datetime`` class
+        (an AttributeError the best-effort guard swallowed).
+        """
+        from apple_mail_mcp.index.disk import parse_emlx
+
+        path = self._write(
+            tmp_path,
+            b"From: sender@example.com\n"
+            b"Subject: repro\n"
+            b"Date: not a date\n"
+            b"Message-ID: <repro-0003@example.com>\n",
+        )
+        parsed = parse_emlx(path)
+        assert parsed is not None
+        # 1160347200 is the plist's date-received in the fixture.
+        assert parsed.date_received == "2006-10-08T22:40:00+00:00"
+        # date_sent has no plist equivalent and keeps the raw text.
+        assert parsed.date_sent == "not a date"
+
+    def test_unparseable_date_without_plist_keeps_raw_text(
+        self, tmp_path: Path
+    ):
+        from apple_mail_mcp.index.disk import parse_emlx
+
+        msg = b"From: a@example.com\nDate: not a date\n\nbody\n"
+        path = tmp_path / "4712.emlx"
+        path.write_bytes(f"{len(msg)}\n".encode() + msg)
+        parsed = parse_emlx(path)
+        assert parsed is not None
+        assert parsed.date_received == "not a date"
+
+    def test_invalid_base64_in_from_keeps_raw_header(self, tmp_path: Path):
+        from apple_mail_mcp.index.disk import parse_emlx
+
+        path = self._write(
+            tmp_path,
+            b"From: =?utf-8?B?x?= <sender@example.com>\n"
+            b"To: dest@example.com\n"
+            b"Subject: =?utf-8?B?x?=\n"
+            b"Reply-To: =?utf-8?B?x?= <reply@example.com>\n"
+            b"Date: Mon, 05 Oct 2026 19:22:59 -0400\n"
+            b"Message-ID: <repro-0002@example.com>\n",
+        )
+        parsed = parse_emlx(path)
+        assert parsed is not None
+        assert parsed.sender == "=?utf-8?B?x?= <sender@example.com>"
+        assert parsed.subject == "=?utf-8?B?x?="
+        assert parsed.reply_to == "=?utf-8?B?x?= <reply@example.com>"
+        assert parsed.date_received.startswith("2026-10-05")
+
+    def test_unexpected_error_surfaces_as_emlx_parse_error(
+        self, tmp_path: Path, monkeypatch
+    ):
+        import email as email_module
+
+        from apple_mail_mcp.index.disk import EmlxParseError, parse_emlx
+
+        path = self._write(tmp_path, b"From: a@example.com\nSubject: x\n")
+
+        def boom(_data: bytes):
+            raise RuntimeError("malformed plist")
+
+        monkeypatch.setattr(email_module, "message_from_bytes", boom)
+        with pytest.raises(EmlxParseError) as excinfo:
+            parse_emlx(path)
+        assert excinfo.value.path == path
+        assert isinstance(excinfo.value.cause, RuntimeError)
+        assert isinstance(excinfo.value.__cause__, RuntimeError)
+        assert "malformed plist" in str(excinfo.value)
+
+    def test_read_error_is_not_swallowed(self, tmp_path: Path, monkeypatch):
+        """A read error reaches the caller (typed), so the DLQ can see it."""
+        from apple_mail_mcp.index.disk import EmlxParseError, parse_emlx
+
+        path = self._write(tmp_path, b"From: a@example.com\nSubject: x\n")
+
+        def denied(_self):
+            raise PermissionError(1, "Operation not permitted")
+
+        monkeypatch.setattr(Path, "read_bytes", denied)
+        with pytest.raises(EmlxParseError) as excinfo:
+            parse_emlx(path)
+        assert isinstance(excinfo.value.cause, PermissionError)
+
+    def test_not_emlx_shaped_still_returns_none(self, tmp_path: Path):
+        from apple_mail_mcp.index.disk import parse_emlx
+
+        path = tmp_path / "1.emlx"
+        path.write_bytes(b"no byte count line")
+        assert parse_emlx(path) is None
+
+
+def _write_emlx(
+    tmp_path: Path, mime_content: bytes, name: str = "1.emlx"
+) -> Path:
+    """Write a minimal .emlx file (byte count + MIME content)."""
+    path = tmp_path / name
+    path.write_bytes(f"{len(mime_content)}\n".encode() + mime_content)
+    return path
+
+
+class TestHeaderDecoding:
+    """Raw 8-bit header bytes must not decay into U+FFFD runs."""
+
+    def test_8bit_subject_is_decoded_as_utf8(self, tmp_path: Path):
+        mime = (
+            b"From: sender@example.com\n"
+            b"Subject: \xf0\x9f\x9a\xa8 Storage 100% Used\n"
+            b"Date: Mon, 15 Jan 2024 10:30:00 -0500\n"
+            b"\n"
+            b"body\n"
+        )
+        result = parse_emlx(_write_emlx(tmp_path, mime))
+        assert result is not None
+        assert result.subject == "\U0001f6a8 Storage 100% Used"
+        assert "�" not in result.subject
+
+    def test_8bit_prefix_and_encoded_word_are_both_decoded(
+        self, tmp_path: Path
+    ):
+        encoded = (
+            "=?UTF-8?B?R2l2ZSBUaGFua3MgZm9yICQzMDAgT0ZGIEVuZHVyYW5jZSBWZWhp"
+            "Y2xlIFByb3RlY3Rpb24=?="
+        )
+        mime = (
+            b"From: sender@example.com\n"
+            b"Subject: \xf0\x9f\xa6\x83 " + encoded.encode() + b"\n"
+            b"Date: Mon, 15 Jan 2024 10:30:00 -0500\n"
+            b"\n"
+            b"body\n"
+        )
+        result = parse_emlx(_write_emlx(tmp_path, mime))
+        assert result is not None
+        assert result.subject.startswith("\U0001f983 ")
+        assert "Give Thanks" in result.subject
+        assert "=?" not in result.subject
+        assert "�" not in result.subject
+
+    def test_plain_ascii_subject_is_unchanged(self, tmp_path: Path):
+        mime = (
+            b"From: sender@example.com\n"
+            b"Subject: Test Email Subject\n"
+            b"Date: Mon, 15 Jan 2024 10:30:00 -0500\n"
+            b"\n"
+            b"body\n"
+        )
+        result = parse_emlx(_write_emlx(tmp_path, mime))
+        assert result is not None
+        assert result.subject == "Test Email Subject"
+
+    def test_encoded_word_subject_is_still_decoded(self, tmp_path: Path):
+        mime = (
+            b"From: sender@example.com\n"
+            b"Subject: =?utf-8?q?Hello_W=C3=B6rld?=\n"
+            b"Date: Mon, 15 Jan 2024 10:30:00 -0500\n"
+            b"\n"
+            b"body\n"
+        )
+        result = parse_emlx(_write_emlx(tmp_path, mime))
+        assert result is not None
+        assert result.subject == "Hello Wörld"
+
+    def test_8bit_sender_name_is_decoded_as_utf8(self, tmp_path: Path):
+        mime = (
+            b"From: Jos\xc3\xa9 Garc\xc3\xada <jose@example.com>\n"
+            b"Subject: Plain\n"
+            b"Date: Mon, 15 Jan 2024 10:30:00 -0500\n"
+            b"\n"
+            b"body\n"
+        )
+        result = parse_emlx(_write_emlx(tmp_path, mime))
+        assert result is not None
+        assert "José García" in result.sender
+        assert "�" not in result.sender
+
+
+class TestHeaderDecodingFoldedWords:
+    """Encoded words follow RFC 2047 whether or not raw bytes are present."""
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "=?UTF-8?Q?Caf=C3=A9?= =?UTF-8?Q?_Owner?=",
+            "=?UTF-8?B?w4dvayB1enVuIGJpciBiYcWfbMSxayBvbGR1xJ91bmRh?=\n"
+            " =?UTF-8?B?IGLDtmzDvG7DvHI=?=",
+            "=?UTF-8?B?5pel5pys?= =?UTF-8?B?6Kqe?=",
+            # A multi-byte character split across two words.
+            "=?UTF-8?B?44GC44GE44GG44GI4w==?= =?UTF-8?B?gYo=?=",
+            "Re: =?iso-8859-1?q?J=F6rg?= wrote",
+        ],
+    )
+    def test_ascii_header_matches_stdlib(self, tmp_path: Path, raw: str):
+        from email.header import decode_header, make_header
+
+        mime = f"From: s@example.com\nSubject: {raw}\n\nbody\n".encode()
+        result = parse_emlx(_write_emlx(tmp_path, mime))
+        assert result is not None
+        unfolded = raw.replace("\n", "")
+        assert result.subject == str(make_header(decode_header(unfolded)))
+        assert "�" not in result.subject
+
+    def test_raw_bytes_before_folded_words(self, tmp_path: Path):
+        mime = (
+            b"From: s@example.com\n"
+            b"Subject: \xf0\x9f\x9a\xa8 =?UTF-8?B?5pel5pys?=\n"
+            b" =?UTF-8?B?6Kqe?= done\n"
+            b"\nbody\n"
+        )
+        result = parse_emlx(_write_emlx(tmp_path, mime))
+        assert result is not None
+        assert result.subject == "\U0001f6a8 日本語 done"
+
+    def test_raw_bytes_with_split_character(self, tmp_path: Path):
+        mime = (
+            b"From: s@example.com\n"
+            b"Subject: \xc3\xa9 =?UTF-8?B?44GC44GE44GG44GI4w==?="
+            b" =?UTF-8?B?gYo=?=\n"
+            b"\nbody\n"
+        )
+        result = parse_emlx(_write_emlx(tmp_path, mime))
+        assert result is not None
+        assert result.subject == "é あいうえお"
+
+    def test_raw_bytes_keep_undecodable_word(self, tmp_path: Path):
+        mime = (
+            b"From: s@example.com\n"
+            b"Subject: \xc3\xa9 =?UTF-8?B?!!!?= tail\n"
+            b"\nbody\n"
+        )
+        result = parse_emlx(_write_emlx(tmp_path, mime))
+        assert result is not None
+        assert result.subject == "é =?UTF-8?B?!!!?= tail"
+
+    def test_8bit_recipient_name_is_decoded_as_utf8(self, tmp_path: Path):
+        mime = (
+            b"From: s@example.com\n"
+            b"To: Jos\xc3\xa9 Garc\xc3\xada <jose@example.com>,"
+            b' "M\xc3\xbcller, J" <jm@example.de>\n'
+            b"Cc: =?UTF-8?Q?Caf=C3=A9?= <cafe@example.fr>\n"
+            b"Subject: Plain\n"
+            b"\nbody\n"
+        )
+        result = parse_emlx(_write_emlx(tmp_path, mime))
+        assert result is not None
+        assert result.to == [
+            {"name": "José García", "address": "jose@example.com"},
+            {"name": "Müller, J", "address": "jm@example.de"},
+        ]
+        assert result.cc == [{"name": "Café", "address": "cafe@example.fr"}]

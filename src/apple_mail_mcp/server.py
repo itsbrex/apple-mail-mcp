@@ -32,6 +32,7 @@ RESOURCES (1 total):
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import logging
 import os
@@ -69,6 +70,28 @@ from .executor import (
 logger = logging.getLogger(__name__)
 
 F = TypeVar("F", bound=Callable[..., Any])
+
+
+class FastMCPUnavailableError(ImportError):
+    """``fastmcp`` cannot be imported from this environment.
+
+    The usual cause is an in-place ``pip``/``pipx`` upgrade from
+    fastmcp 3.2 or older. Since 3.3 the code ships in ``fastmcp-slim``,
+    which installs into the same ``fastmcp/`` directory; pip writes the
+    new files, then removes the old distribution and takes the shared
+    files with it. ``str()`` of this error is the repair instruction.
+    """
+
+    def __init__(self, cause: ImportError) -> None:
+        super().__init__(
+            "apple-mail-mcp cannot start: the fastmcp package in this "
+            f"environment is missing or incomplete ({cause}).\n"
+            "An in-place upgrade with pip or pipx leaves it that way. "
+            "Reinstall to repair it:\n"
+            "  pipx reinstall apple-mail-mcp\n"
+            f"  {sys.executable} -m pip install --force-reinstall "
+            "apple-mail-mcp"
+        )
 
 
 class _LazyFastMCP:
@@ -129,9 +152,14 @@ class _LazyFastMCP:
 
         Pass this, not ``mcp``, wherever a ``FastMCP`` is required, e.g.
         ``fastmcp.Client(mcp.server)``.
+
+        Raises ``FastMCPUnavailableError`` when fastmcp cannot be imported.
         """
         if self._server is None:
-            from fastmcp import FastMCP
+            try:
+                from fastmcp import FastMCP
+            except ImportError as exc:
+                raise FastMCPUnavailableError(exc) from exc
 
             server = FastMCP(self._name)
             for kwargs, fn in self._tools:
@@ -334,6 +362,13 @@ class EmailFull(TypedDict, total=False):
     attachments: list[AttachmentSummary]
 
 
+# Loaded on first use by datetime.strptime() and asyncio.to_thread().
+# A Python upgrade that replaces the interpreter's files under a
+# running server makes that first use fail with "No module named ...",
+# so load them while the files are known to be there.
+for _lazy_module in ("_strptime", "concurrent.futures.thread"):
+    importlib.import_module(_lazy_module)
+
 # ========== Helper Functions ==========
 
 
@@ -438,6 +473,49 @@ def _search_index_error(manager, exc: Exception) -> str:
     return (
         f"Search index error: {detail}. "
         f"Try 'apple-mail-mcp rebuild' if this persists."
+    )
+
+
+# A search answered from an index nobody is updating says so once the
+# last sync is older than this.
+_FRESHNESS_NOTE_AFTER_HOURS = 1.0
+
+
+def _index_freshness_note(manager) -> tuple[datetime, str] | None:
+    """Last sync time and a warning, when the index is not being kept
+    current; None when it is, or when that cannot be determined.
+
+    The index is current while some process holds the writer lock (a
+    server watching the Mail store) or a sync ran within the last
+    hour. Otherwise mail that arrived since the last sync is absent,
+    and a caller that is not told will read "no results" as "no such
+    mail". Never raises: this only annotates a search that worked.
+    """
+    try:
+        last_sync = manager.last_sync_time()
+        if not isinstance(last_sync, datetime):
+            return None
+        age_hours = (datetime.now() - last_sync).total_seconds() / 3600
+        if age_hours < _FRESHNESS_NOTE_AFTER_HOURS:
+            return None
+
+        from .index import IndexLock
+
+        if IndexLock(manager.db_path).holder() is not None:
+            return None
+    except Exception:
+        return None
+
+    if age_hours < 48:
+        age = f"{age_hours:.0f} hours"
+    else:
+        age = f"{age_hours / 24:.0f} days"
+    return last_sync, (
+        f"The search index was last synced {last_sync:%Y-%m-%d %H:%M} "
+        f"({age} ago) and no running server is updating it, so mail "
+        "that arrived since then is missing from search. Use "
+        "get_emails() for recent mail. To refresh the index, run "
+        "'apple-mail-mcp sync' from a terminal with Full Disk Access."
     )
 
 
@@ -1203,6 +1281,29 @@ async def _resolve_emlx_path(
     return emlx_path
 
 
+async def _available_attachments(emlx_path: _Path) -> str:
+    """Sentence naming the attachments an email does have.
+
+    Appended to a "not found" error so the caller can correct the
+    filename in one step instead of guessing.
+    """
+    from .index.disk import parse_emlx
+
+    try:
+        parsed = await asyncio.to_thread(parse_emlx, emlx_path)
+    except Exception:
+        parsed = None
+    if parsed is None:
+        return "Call get_email() to see its attachments."
+    names = [a.filename for a in (parsed.attachments or [])]
+    if not names:
+        return (
+            "This copy of the email has no attachments; another copy "
+            "of the same message (for example in Sent Items) may."
+        )
+    return "It has: " + ", ".join(f"'{n}'" for n in names) + "."
+
+
 @mcp.tool(annotations=READ_ONLY_TOOL_ANNOTATIONS)
 async def get_email_links(
     message_id: int,
@@ -1299,7 +1400,8 @@ async def get_email_attachment(
         ) from exc
     if result is None:
         raise ValueError(
-            f"Attachment '{filename}' not found in email {message_id}."
+            f"Attachment '{filename}' not found in email {message_id}. "
+            + await _available_attachments(emlx_path)
         )
 
     raw_bytes, mime_type = result
@@ -1404,6 +1506,11 @@ async def search(
         {"result": [], "hint": "..."} — the hint suggests how to
         adjust the query (fewer keywords, different scope).
 
+        When the index is behind (last synced over an hour ago and
+        no running server updating it), results come wrapped as
+        {"result": [...], "note": "..."}; the note gives the last
+        sync time and how to reach newer mail.
+
         When the search index cannot answer, the hint says so
         instead of suggesting other keywords: an unbuilt index
         (subject/sender still searched live, bodies not) or an
@@ -1435,20 +1542,31 @@ async def search(
 
     manager = _get_index_manager()
     indexed = manager.has_index()
+    behind = _index_freshness_note(manager) if indexed else None
 
     def _maybe_hint(results: list) -> list | dict:
         """Return results, or explain an empty one.
 
         A genuine zero-match keeps the keyword hint (#99). An index
         that could not answer says so instead, because retrying with
-        different keywords cannot fix it (#110).
+        different keywords cannot fix it (#110). An index that is
+        behind says so on every answer, empty or not.
         """
         if results:
+            if behind:
+                return {"result": results, "note": behind[1]}
             return results
         if not indexed:
             return {"result": [], "hint": _jxa_fallback_message(manager)}
         if _index_is_empty(manager):
             return {"result": [], "hint": _empty_index_message(manager)}
+        if behind:
+            last_sync, note = behind
+            if after and after > f"{last_sync:%Y-%m-%d}":
+                # Nothing that recent is in the index: other keywords
+                # cannot help.
+                return {"result": [], "hint": note}
+            return {"result": [], "hint": _EMPTY_HINT, "note": note}
         return {"result": [], "hint": _EMPTY_HINT}
 
     if _hidden_account(account):

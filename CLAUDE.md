@@ -94,7 +94,7 @@ Startup Sync Flow:
 3. Calculate diff:
    - NEW: on disk, not in DB → parse & insert
    - DELETED: in DB, not on disk → remove from DB
-   - MOVED: same ID, different path → update path
+   - MOVED: same ID, different path → re-read the file
 ```
 
 **Performance:**
@@ -140,7 +140,7 @@ Server startup → IndexManager.sync_updates()
                         ↓
     NEW → parse_emlx() → INSERT
     DELETED → DELETE from DB
-    MOVED → UPDATE emlx_path
+    MOVED → parse_emlx() → REPLACE (path-only UPDATE if it won't parse)
 ```
 
 ### Hybrid Access Pattern
@@ -285,7 +285,8 @@ manager.clear_parse_failure(emlx_path)  # called on successful re-parse
 ```python
 from apple_mail_mcp.index.disk import (
     find_mail_directory,      # → ~/Library/Mail/V10/
-    parse_emlx,               # Parse single .emlx file
+    parse_emlx,               # Parse single .emlx file; raises EmlxParseError
+    EmlxParseError,           # .cause holds the original exception
     scan_all_emails,          # Iterator over all emails (with content)
     get_disk_inventory,       # Fast walk, NO content parsing → dict
     iter_disk_inventory,      # Streaming variant → generator (added v0.3.0)
@@ -449,6 +450,7 @@ apple-mail-mcp serve -r     # Run in read-only mode
 apple-mail-mcp --watch      # Run with real-time index updates
 apple-mail-mcp init         # Write a commented config.toml template
 apple-mail-mcp index        # Build search index from disk
+apple-mail-mcp sync         # Apply what changed since the last sync
 apple-mail-mcp status       # Show index statistics
 apple-mail-mcp rebuild      # Force rebuild index
 apple-mail-mcp search       # Search emails (JSON output)
@@ -493,7 +495,7 @@ apple-mail-mcp integrate claude  # Generate a Claude Code skill file
 
 | Workflow | Trigger | What it does |
 |----------|---------|--------------|
-| `lint.yml` | Push/PR to `main` | `ruff check` + `ruff format --check` on `src/ tests/`; pytest on Linux × Python 3.11/3.12/3.13; one macOS 3.13 run on main. Mirrored locally by `just check`. |
+| `lint.yml` | Push/PR to `main` | `lint` job: `ruff check` + `ruff format --check` on `src/ tests/`, `ty check src/`. `test` job: pytest on Linux × Python 3.11–3.14; one macOS 3.13 run on main. All install with `uv sync --locked`. Mirrored locally by `just check`. |
 | `release.yml` | Tag push (`v*`) | `uv build` → PyPI publish → GitHub Release → MCP registry |
 | `docs.yml` | Push to `main` touching `docs/**` | zensical build → GitHub Pages |
 
@@ -604,15 +606,30 @@ start rather than silently using degraded config.
 | `APPLE_MAIL_READ_ONLY` | `[server] read_only` | `false` | Disable write operations (enforced via `_ensure_writable()` in `server.py`, #80) |
 | `APPLE_MAIL_LOCK_RETRY_SECONDS` | `[server] lock_retry_seconds` | `180` | How often an index-passive server retries the index writer lock (min 1, #106) |
 
-**Single index writer (#106)**: only one process may sync/watch the
-index. `serve` try-acquires an advisory flock (`IndexLock`,
-`index/lock.py`) on `index.db.lock` before its background sync; losers
-run index-passive (`IndexManager.index_writer = False` gates all index
-writes) and retry every `lock_retry_seconds`, promoting on success.
-CLI `index`/`rebuild` block up to 30s for the same lock, then fail with
-instructions. `index_writer` is deliberately orthogonal to `read_only`:
-the former is cross-process index coordination, the latter gates JXA
-mail mutations.
+**Single index writer (#106, #130, #122)**: only one process may write
+the index, and it holds the advisory flock (`IndexLock`,
+`index/lock.py`, on `index.db.lock`) only while it is writing.
+`_run_serve` try-acquires it and runs `_writer_duties()` (sync, then
+watcher). The process calls `_stand_down()` — `index_writer = False`,
+then release — when the sync was blocked (`last_sync_blocked`; it then
+stops contending), when no watcher is running after the sync, or when
+the watcher fails to start. Only a server with a live watcher keeps
+the lock. Losers and no-index servers run index-passive
+(`IndexManager.index_writer = False` gates all index writes) and retry
+every `lock_retry_seconds` via `_index_writer_retry_loop`, which a
+no-index server enters with `ready=manager.has_index`. The holder
+writes its pid and start time into the lockfile; `IndexLock.holder()`
+reads them for `status` and for CLI errors. CLI `sync`/`index`/`rebuild`
+block up to 30s for the lock, then exit 1 naming the holder.
+
+**Index freshness**: `sync_from_disk()` and every watcher batch that
+changes rows stamp `sync_state.last_sync`
+(`IndexManager.last_sync_time()`). `search()` calls
+`_index_freshness_note()`: with the last sync over an hour old and no
+lock holder, results come back as `{"result": [...], "note": ...}`.
+`status` prints the stale warning only when no process holds the lock.
+`index_writer` is deliberately orthogonal to `read_only`: the former is
+cross-process index coordination, the latter gates JXA mail mutations.
 
 **Empty list semantics**: `exclude_mailboxes = []` in TOML (or empty
 string in env) explicitly means "no exclusions" — different from
@@ -668,7 +685,7 @@ Chart PNGs are committed (they ARE the results). JSON and HTML in `benchmarks/re
 | **Path Traversal** | Path validation in file watcher | watcher.py |
 | **Data Exposure** | Database and attachment cache files created with 0o600 permissions | schema.py, server.py |
 | **Unbounded Memory** | Pending changes limit in watcher | watcher.py |
-| **Excluded-Account Exposure** | `APPLE_MAIL_INDEX_EXCLUDE_ACCOUNTS` boundary (#90). Every NEW tool/read path must gate: `_hidden_account()` at tool entry, `exclude_accounts` in SQL search, `_path_in_excluded_account()` before disk reads, `_resolve_visible_account()` before any JXA call that defaults to `Mail.accounts()[0]` | server.py, index/search.py |
+| **Excluded-Account Exposure** | `APPLE_MAIL_INDEX_EXCLUDE_ACCOUNTS` boundary (#90). Every NEW tool/read path must gate: `_hidden_account()` at tool entry, `exclude_accounts` in SQL search, `_path_in_excluded_account()` before disk reads, `_resolve_visible_account()` before any JXA call that defaults to `Mail.accounts()[0]`. `AccountMap.ensure_loaded()` raises when the JXA lookup fails and exclusions are configured (names cannot be resolved, so nothing could be filtered); with none configured it degrades to UUID passthrough for the TTL (#121) | server.py, index/search.py, index/accounts.py |
 
 ## Agent skills
 

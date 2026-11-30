@@ -24,15 +24,19 @@ Mail.app storage structure:
 
 from __future__ import annotations
 
+import base64
+import binascii
 import email
 import logging
 import mimetypes
 import plistlib
+import quopri
 import re
+import unicodedata
 import warnings
 from dataclasses import dataclass, field
 from email.errors import HeaderParseError
-from email.header import decode_header, make_header
+from email.header import Header, decode_header, make_header
 from email.utils import getaddresses
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -48,6 +52,137 @@ MAIL_VERSION = "V10"
 
 # Cached result of find_mail_directory()
 _cached_mail_dir: Path | None = None
+
+# Charsets that mean "raw bytes, no declared encoding".
+_UNKNOWN_CHARSETS = ("unknown-8bit", "unknown", "")
+
+# RFC 2047 encoded word: =?charset?encoding?text?=
+_ENCODED_WORD = re.compile(r"=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?=")
+
+
+def _decode_bytes(value: bytes, charset: str = "") -> str:
+    """Decode raw header bytes without losing non-ASCII characters.
+
+    ``unknown-8bit`` means "raw bytes, no declared encoding". Rendering
+    those bytes as ASCII replaces every non-ASCII byte with U+FFFD - one
+    replacement character per byte, so a single 4-byte emoji turns into
+    four. Those byte runs are UTF-8 in practice, so they are decoded as
+    UTF-8 here; ``errors="replace"`` is only the last resort for bytes
+    that are not valid UTF-8.
+    """
+    name = (charset or "").lower()
+    if name in _UNKNOWN_CHARSETS:
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            return value.decode("utf-8", errors="replace")
+    try:
+        return value.decode(charset)
+    except (UnicodeDecodeError, LookupError):
+        pass
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return value.decode("utf-8", errors="replace")
+
+
+def _decode_header_parts(parts: list[tuple[object, object]]) -> list[str]:
+    """Turn ``decode_header()`` parts into text pieces."""
+    out: list[str] = []
+    for value, charset in parts:
+        if isinstance(value, bytes):
+            name = charset if isinstance(charset, str) else ""
+            out.append(_decode_bytes(value, name))
+        else:
+            out.append(value if isinstance(value, str) else str(value))
+    return out
+
+
+def _decode_encoded_words(text: str) -> str:
+    """Decode RFC 2047 encoded words inside already-decoded text.
+
+    For headers that carry raw 8-bit bytes next to an encoded word:
+    :func:`email.header.decode_header` escapes the non-ASCII part of
+    such a string, so the words are split out here and everything else
+    is kept verbatim. Whitespace between two adjacent encoded words is
+    dropped (RFC 2047 section 6.2), and adjacent words in the same
+    charset are joined before decoding so a character split across two
+    words survives.
+    """
+    if "=?" not in text:
+        return text
+    out: list[str] = []
+    pending = bytearray()
+    pending_charset = ""
+    prev_encoded = False
+    last = 0
+
+    def flush() -> None:
+        if pending:
+            out.append(_decode_bytes(bytes(pending), pending_charset))
+            pending.clear()
+
+    for match in _ENCODED_WORD.finditer(text):
+        gap = text[last : match.start()]
+        last = match.end()
+        charset = match.group(1).lower()
+        payload = match.group(3)
+        try:
+            if match.group(2).lower() == "b":
+                # Tolerate missing padding, reject anything else.
+                padded = payload + "=" * (-len(payload) % 4)
+                data = base64.b64decode(padded, validate=True)
+            else:
+                data = quopri.decodestring(payload.replace("_", " "))
+        except (ValueError, binascii.Error):
+            flush()
+            out.append(gap)
+            out.append(match.group(0))
+            prev_encoded = False
+            continue
+        joins_previous = prev_encoded and not gap.strip()
+        if not (joins_previous and charset == pending_charset):
+            flush()
+            if not joins_previous:
+                out.append(gap)
+            pending_charset = charset
+        pending += data
+        prev_encoded = True
+    flush()
+    out.append(text[last:])
+    return "".join(out)
+
+
+def _header_text(value: object) -> str:
+    """Return a header value as text, or "" when the header is absent.
+
+    A header with raw 8-bit bytes arrives as an
+    :class:`email.header.Header` under the compat32 policy; its bytes
+    are decoded as UTF-8 rather than through ``str()``, which renders
+    each non-ASCII byte as U+FFFD. Encoded words are left as they are.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, Header):
+        return "".join(_decode_header_parts(decode_header(value)))
+    return str(value)
+
+
+def _decode_header_text(raw: object) -> str:
+    """Decode a mail header into display text.
+
+    Pure-ASCII text goes through the stdlib RFC 2047 decoder. Text that
+    carries non-ASCII characters outside an encoded word (raw 8-bit
+    bytes in the header) is decoded as UTF-8 and scanned for encoded
+    words afterwards, because the stdlib decoder escapes that text.
+    """
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", errors="replace")
+    else:
+        text = _header_text(raw)
+    if text.isascii():
+        return str(make_header(decode_header(text)))
+    return _decode_encoded_words(text)
 
 
 def _detect_mail_version() -> str:
@@ -147,15 +282,39 @@ def _read_recipients(
     that fails to decode is kept raw rather than dropping the message.
     """
     recipients = []
-    for name, address in getaddresses(msg.get_all(header, [])):
+    values = [_header_text(v) for v in msg.get_all(header, [])]
+    for name, address in getaddresses(values):
         if not address:
             continue
         try:
-            name = str(make_header(decode_header(name)))
+            name = _decode_header_text(name)
         except (UnicodeDecodeError, LookupError, HeaderParseError):
             pass
         recipients.append({"name": name, "address": address})
     return recipients
+
+
+class EmlxParseError(Exception):
+    """parse_emlx could not turn ``path`` into an :class:`EmlxEmail`.
+
+    Raised for any exception the parser does not handle itself — a read
+    error, a header that breaks the stdlib, a bug — with the original
+    exception as ``cause`` (and ``__cause__``). Callers that index many
+    files catch this per file and record it in the dead-letter queue
+    instead of aborting the whole pass (#125). Two documented outcomes
+    stay silent: a file that is not .emlx-shaped (too large, no
+    byte-count line) or no longer exists returns ``None``, and the
+    plist footer is parsed best-effort (a broken plist only loses
+    read/flagged/date fallback).
+    """
+
+    def __init__(self, path: Path, cause: BaseException) -> None:
+        super().__init__(f"{path}: {cause}")
+        self.path = path
+        self.cause = cause
+        # ``raise … from`` sets this too; set it here so an instance
+        # built directly (tests, other callers) carries its cause.
+        self.__cause__ = cause
 
 
 def find_mail_directory() -> Path:
@@ -214,7 +373,15 @@ def parse_emlx(path: Path) -> EmlxEmail | None:
         path: Path to .emlx file
 
     Returns:
-        EmlxEmail with parsed content, or None if parsing fails
+        EmlxEmail with parsed content, or None if the file is not
+        .emlx-shaped (over MAX_EMLX_SIZE, or no byte-count line) or
+        no longer exists.
+
+    Raises:
+        EmlxParseError: for anything else that goes wrong — the file
+            could not be read, a header broke the stdlib parsers, the
+            MIME parse itself failed. The original exception is
+            ``cause`` so callers can still retry a read error.
     """
     try:
         # Check file size to prevent OOM from huge/malformed files
@@ -241,26 +408,29 @@ def parse_emlx(path: Path) -> EmlxEmail | None:
         # Parse MIME message
         msg = email.message_from_bytes(mime_content)
 
-        # Extract subject with proper decoding
-        subject = ""
-        if msg["Subject"]:
+        # Extract subject with proper decoding. A broken RFC 2047
+        # encoded-word (bad base64) raises HeaderParseError, which is
+        # not a ValueError — fall back to the raw text like the
+        # UnicodeDecodeError branch does (#125).
+        subject = _header_text(msg["Subject"])
+        if subject:
             try:
-                subject = str(make_header(decode_header(msg["Subject"])))
-            except (UnicodeDecodeError, LookupError):
-                subject = msg["Subject"] or ""
+                subject = _decode_header_text(msg["Subject"])
+            except (UnicodeDecodeError, LookupError, HeaderParseError):
+                pass
 
         # Extract sender
-        sender = msg["From"] or ""
+        sender = _header_text(msg["From"])
         if sender:
             try:
-                sender = str(make_header(decode_header(sender)))
-            except (UnicodeDecodeError, LookupError):
+                sender = _decode_header_text(msg["From"])
+            except (UnicodeDecodeError, LookupError, HeaderParseError):
                 pass
 
         # Extract received date from Received header (delivery time)
         # Falls back to Date header if no Received header exists
         date_received = ""
-        received_header = msg["Received"]
+        received_header = _header_text(msg["Received"])
         if received_header:
             try:
                 from email.utils import parsedate_to_datetime
@@ -273,14 +443,20 @@ def parse_emlx(path: Path) -> EmlxEmail | None:
                     date_received = dt.isoformat()
             except (ValueError, TypeError):
                 pass
-        if not date_received and msg["Date"]:
+        # A Date header the stdlib cannot parse (a raw non-ASCII byte
+        # where the timezone sign belongs, in pre-2010 mail migrated
+        # from other MTAs) is kept as text, but only as the last resort
+        # behind the plist's date-received below.
+        date_header = _header_text(msg["Date"])
+        unparsed_date = ""
+        if not date_received and date_header:
             try:
                 from email.utils import parsedate_to_datetime
 
-                dt = parsedate_to_datetime(msg["Date"])
+                dt = parsedate_to_datetime(date_header)
                 date_received = dt.isoformat()
             except (ValueError, TypeError):
-                date_received = msg["Date"]
+                unparsed_date = date_header
 
         # Extract body text
         body = _extract_body_text(msg)
@@ -293,23 +469,23 @@ def parse_emlx(path: Path) -> EmlxEmail | None:
 
         # Extract sent date from Date header (composition time)
         date_sent = ""
-        if msg["Date"]:
+        if date_header:
             try:
                 from email.utils import parsedate_to_datetime
 
-                dt = parsedate_to_datetime(msg["Date"])
+                dt = parsedate_to_datetime(date_header)
                 date_sent = dt.isoformat()
             except (ValueError, TypeError):
-                date_sent = msg["Date"]
+                date_sent = date_header
 
-        reply_to = ""
-        if msg["Reply-To"]:
+        reply_to = _header_text(msg["Reply-To"])
+        if reply_to:
             try:
-                reply_to = str(make_header(decode_header(msg["Reply-To"])))
-            except (UnicodeDecodeError, LookupError):
-                reply_to = msg["Reply-To"] or ""
+                reply_to = _decode_header_text(msg["Reply-To"])
+            except (UnicodeDecodeError, LookupError, HeaderParseError):
+                pass
 
-        message_id_header = msg.get("Message-ID", "") or ""
+        message_id_header = _header_text(msg.get("Message-ID", ""))
 
         # Extract read/flagged from plist footer flags bitmask
         read = None
@@ -330,6 +506,8 @@ def parse_emlx(path: Path) -> EmlxEmail | None:
                         date_received = dt.isoformat()
             except Exception:
                 pass  # Plist parsing is best-effort
+        if not date_received:
+            date_received = unparsed_date
 
         return EmlxEmail(
             id=msg_id,
@@ -348,9 +526,16 @@ def parse_emlx(path: Path) -> EmlxEmail | None:
             cc=_read_recipients(msg, "Cc"),
         )
 
-    except (OSError, ValueError, UnicodeDecodeError, LookupError):
-        # Skip malformed files
+    except FileNotFoundError:
+        # Gone between inventory and parse (Mail.app moved or deleted
+        # it): not a parse failure, the next sync drops it. Keep None.
         return None
+    except Exception as e:
+        # Never swallow anything else: the caller decides whether to
+        # retry (a read error while Mail.app is still writing), record
+        # the file in the dead-letter queue, or skip it. Returning None
+        # here used to hide read errors from the DLQ entirely (#125).
+        raise EmlxParseError(path, e) from e
 
 
 def _decoded_payload(part: email.message.Message) -> bytes | None:
@@ -734,6 +919,15 @@ def _extract_attachments(
     return attachments
 
 
+def _filename_key(name: str) -> str:
+    """Filename reduced to what a caller can reliably retype.
+
+    Case, runs of whitespace and Unicode composition differ between
+    what a header carries and what a caller copies from a listing.
+    """
+    return " ".join(unicodedata.normalize("NFC", name).split()).lower()
+
+
 def get_attachment_content(
     emlx_path: Path, target_filename: str
 ) -> tuple[bytes, str] | None:
@@ -797,7 +991,7 @@ def get_attachment_content(
                     # advertised for this part. (#86)
                     fname = _synthetic_inline_name(cid, ct)
 
-            if fname.strip().lower() != target_filename.strip().lower():
+            if _filename_key(fname) != _filename_key(target_filename):
                 continue
 
             # Primary path: embedded MIME payload
@@ -812,7 +1006,7 @@ def get_attachment_content(
             result = _read_external_attachment(
                 emlx_path,
                 part_number,
-                target_filename,
+                fname,
             )
             if result is not None:
                 return result
