@@ -1977,14 +1977,15 @@ async def _evict_index_rows(
         )
 
 
-# A move keeps the message and can be moved back, so it is not marked
-# destructive (Trash is just another target mailbox). It is not
-# declared idempotent: the same call again looks in the source
-# mailbox, no longer finds the message there, and raises.
+# Hints describe the worst case. Trash is a valid target, and a
+# message moved there can be deleted for good, so a move is marked
+# destructive. It is not declared idempotent: the same call again
+# looks in the source mailbox, no longer finds the message there, and
+# raises.
 @mcp.tool(
     annotations={
         "readOnlyHint": False,
-        "destructiveHint": False,
+        "destructiveHint": True,
         "idempotentHint": False,
         "openWorldHint": True,
     }

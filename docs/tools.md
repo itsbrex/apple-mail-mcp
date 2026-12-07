@@ -27,7 +27,7 @@ The three write tools declare `readOnlyHint: false` and `openWorldHint: true`, a
 | Tool | `destructiveHint` | `idempotentHint` | Why |
 |------|-------------------|------------------|-----|
 | `update_email_status()` | `false` | `true` | Setting a flag twice leaves the same state; no content is lost |
-| `move_email()` | `false` | `false` | The message is kept and can be moved back. A repeat call no longer finds it in the source mailbox and raises |
+| `move_email()` | `true` | `false` | `Trash` is a valid target, and a message moved there can be deleted for good. A repeat call no longer finds it in the source mailbox and raises |
 | `send_email()` | `true` | `false` | A sent message cannot be recalled. Hints describe the worst case, so the default draft path is classified the same way |
 
 ---

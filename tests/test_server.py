@@ -1725,13 +1725,13 @@ class TestToolAnnotations:
 
     @pytest.mark.asyncio
     async def test_write_tools_declare_their_worst_case(self):
-        """send_email can transmit, so it alone is destructive; only a
-        status change is safe to repeat."""
+        """send_email can transmit and move_email can target Trash, so
+        both are destructive; only a status change is safe to repeat."""
         from fastmcp import Client
 
         expected = {
             "update_email_status": (False, True),
-            "move_email": (False, False),
+            "move_email": (True, False),
             "send_email": (True, False),
         }
         writes = {n for n, w in self._tool_writes().items() if w}
