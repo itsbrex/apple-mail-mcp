@@ -10,12 +10,16 @@ from pathlib import Path
 import pytest
 
 from apple_mail_mcp.index.schema import (
+    INSERT_EMAIL_SQL,
     SCHEMA_VERSION,
     _run_migrations,
+    email_to_row,
     init_database,
     insert_attachments,
+    migrate_database,
     optimize_fts_index,
     rebuild_fts_index,
+    repair_fts_index,
 )
 
 
@@ -162,6 +166,102 @@ class TestFtsTriggers:
         assert cursor.fetchone() is not None
 
 
+def _fts_doc_count(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT COUNT(*) FROM emails_fts_docsize").fetchone()[0]
+
+
+def _fts_integrity_check(conn: sqlite3.Connection) -> None:
+    """Raises sqlite3.DatabaseError if emails_fts disagrees with emails."""
+    conn.execute(
+        "INSERT INTO emails_fts(emails_fts, rank) VALUES('integrity-check', 1)"
+    )
+
+
+def _upsert(conn: sqlite3.Connection, content: str) -> None:
+    """Index message 1 the way the watcher and sync do."""
+    email = {
+        "id": 1,
+        "subject": "Subject",
+        "sender": "a@example.com",
+        "content": content,
+    }
+    conn.execute(INSERT_EMAIL_SQL, email_to_row(email, "acc", "INBOX"))
+    conn.commit()
+
+
+class TestReplaceKeepsFtsInStep:
+    """INSERT OR REPLACE must not strand the replaced row's tokens.
+
+    The watcher re-indexes a message whenever Mail rewrites its .emlx
+    (every read/flag change), through INSERT_EMAIL_SQL. SQLite only
+    fires the DELETE trigger for the replaced row when
+    recursive_triggers is on.
+    """
+
+    def test_reindex_removes_old_tokens(self, temp_db: sqlite3.Connection):
+        _upsert(temp_db, "oldword123")
+        _upsert(temp_db, "newword456")
+
+        old = temp_db.execute(
+            "SELECT rowid FROM emails_fts WHERE emails_fts MATCH 'oldword123'"
+        ).fetchall()
+        new = temp_db.execute(
+            "SELECT rowid FROM emails_fts WHERE emails_fts MATCH 'newword456'"
+        ).fetchall()
+        assert old == []
+        assert len(new) == 1
+
+    def test_reindex_leaves_one_fts_entry_per_email(
+        self, temp_db: sqlite3.Connection
+    ):
+        for content in ("one", "two", "three"):
+            _upsert(temp_db, content)
+
+        assert _fts_doc_count(temp_db) == 1
+        _fts_integrity_check(temp_db)
+
+    def test_file_connections_enable_recursive_triggers(
+        self, temp_db_path: Path
+    ):
+        conn = init_database(temp_db_path)
+        try:
+            assert conn.execute("PRAGMA recursive_triggers").fetchone()[0] == 1
+        finally:
+            conn.close()
+
+
+class TestRepairFtsIndex:
+    """Indexes written before the pragma carry stale entries."""
+
+    @pytest.fixture
+    def drifted_db(self, temp_db: sqlite3.Connection) -> sqlite3.Connection:
+        temp_db.execute("PRAGMA recursive_triggers=OFF")
+        _upsert(temp_db, "oldword123")
+        _upsert(temp_db, "newword456")
+        temp_db.execute("PRAGMA recursive_triggers=ON")
+        assert _fts_doc_count(temp_db) == 2  # the pre-fix state
+        return temp_db
+
+    def test_rebuilds_a_drifted_index(self, drifted_db: sqlite3.Connection):
+        assert repair_fts_index(drifted_db) is True
+
+        assert _fts_doc_count(drifted_db) == 1
+        _fts_integrity_check(drifted_db)
+        hits = drifted_db.execute(
+            "SELECT rowid FROM emails_fts WHERE emails_fts MATCH 'newword456'"
+        ).fetchall()
+        assert len(hits) == 1
+
+    def test_leaves_a_consistent_index_alone(
+        self, populated_db: sqlite3.Connection
+    ):
+        assert repair_fts_index(populated_db) is False
+
+    def test_second_call_is_a_no_op(self, drifted_db: sqlite3.Connection):
+        repair_fts_index(drifted_db)
+        assert repair_fts_index(drifted_db) is False
+
+
 class TestInitDatabase:
     """Tests for database initialization."""
 
@@ -258,8 +358,8 @@ class TestFtsOperations:
         optimize_fts_index(populated_db)
 
 
-class TestMigrationV3ToV4:
-    """Tests for v3→v4 schema migration (attachment support)."""
+class TestUpgradeFromV3:
+    """A v3 index (no attachment support) upgrades to the current schema."""
 
     @pytest.fixture
     def v3_db(self):
@@ -308,9 +408,14 @@ class TestMigrationV3ToV4:
     def test_migration_adds_attachment_count_column(self, v3_db):
         _run_migrations(v3_db, 3, SCHEMA_VERSION)
 
-        # attachment_count should exist and default to 0
+        # attachment_count should exist and default to 0. Checked on a
+        # fresh row: the v6 step clears pre-existing ones (#105).
+        v3_db.execute(
+            "INSERT INTO emails (message_id, account, mailbox) "
+            "VALUES (2, 'acc', 'INBOX')"
+        )
         cursor = v3_db.execute(
-            "SELECT attachment_count FROM emails WHERE message_id = 1"
+            "SELECT attachment_count FROM emails WHERE message_id = 2"
         )
         assert cursor.fetchone()[0] == 0
 
@@ -330,8 +435,9 @@ class TestMigrationV3ToV4:
         assert cursor.fetchone()[0] == SCHEMA_VERSION
 
 
-class TestMigrationV4ToV5:
-    """Tests for v4→v5 schema migration (failed_index_jobs DLQ, #58)."""
+class TestUpgradeFromV4:
+    """A v4 index (no failed_index_jobs table, #58) upgrades to the
+    current schema."""
 
     @pytest.fixture
     def v4_db(self):
@@ -401,19 +507,207 @@ class TestMigrationV4ToV5:
         )
         assert cursor.fetchone() is not None
 
-    def test_migration_preserves_existing_data(self, v4_db):
+    def test_migration_clears_rows_for_reindex(self, v4_db):
+        # Rows from any older schema carry collapsed mailbox names and
+        # are cleared for a full-path re-index (#105).
         _run_migrations(v4_db, 4, SCHEMA_VERSION)
 
-        cursor = v4_db.execute(
-            "SELECT subject FROM emails WHERE message_id = 1"
-        )
-        assert cursor.fetchone()[0] == "Pre-existing email"
+        cursor = v4_db.execute("SELECT COUNT(*) FROM emails")
+        assert cursor.fetchone()[0] == 0
 
     def test_migration_updates_version(self, v4_db):
         _run_migrations(v4_db, 4, SCHEMA_VERSION)
 
         cursor = v4_db.execute("SELECT version FROM schema_version")
         assert cursor.fetchone()[0] == SCHEMA_VERSION
+
+
+class TestMigrationV5ToV6:
+    """v5→v6 clears rows indexed with collapsed mailbox names (#105)."""
+
+    @pytest.fixture
+    def v5_db_path(self, tmp_path: Path) -> Path:
+        """A v5 index file whose rows carry the old collapsed names."""
+        path = tmp_path / "v5.db"
+        conn = init_database(path)
+        conn.execute("UPDATE schema_version SET version = 5")
+        conn.execute(
+            "INSERT INTO emails (message_id, account, mailbox, subject) "
+            "VALUES (1, 'acc', 'Ablage', 'Collapsed nested mail')"
+        )
+        conn.execute(
+            "INSERT INTO attachments (email_rowid, filename) "
+            "VALUES (last_insert_rowid(), 'a.pdf')"
+        )
+        conn.execute(
+            "INSERT INTO sync_state (account, mailbox) VALUES ('acc', 'Ablage')"
+        )
+        conn.execute(
+            "INSERT INTO failed_index_jobs "
+            "(emlx_path, account, mailbox, error_type, error_message) "
+            "VALUES ('/x.emlx', 'acc', 'Ablage', 'E', 'm')"
+        )
+        conn.commit()
+        conn.close()
+        return path
+
+    def _count(self, conn, table: str) -> int:
+        return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+    def test_opening_without_migrate_leaves_the_index_alone(
+        self, v5_db_path: Path
+    ):
+        """A process that will not refill the index must not clear it."""
+        conn = init_database(v5_db_path, migrate=False)
+
+        assert self._count(conn, "emails") == 1
+        assert self._count(conn, "attachments") == 1
+        version = conn.execute("SELECT version FROM schema_version").fetchone()
+        assert version[0] == 5
+        conn.close()
+
+    def test_migrate_database_upgrades_an_open_index(self, v5_db_path: Path):
+        conn = init_database(v5_db_path, migrate=False)
+
+        assert migrate_database(conn) is True
+        assert self._count(conn, "emails") == 0
+        version = conn.execute("SELECT version FROM schema_version").fetchone()
+        assert version[0] == SCHEMA_VERSION
+        assert migrate_database(conn) is False
+        conn.close()
+
+    def test_index_without_a_version_row_upgrades(self, v5_db_path: Path):
+        """An empty schema_version table reads as version 0; the
+        upgrade must still end at the current version, every start."""
+        conn = init_database(v5_db_path, migrate=False)
+        conn.execute("DELETE FROM schema_version")
+        conn.commit()
+        conn.close()
+
+        for _ in range(2):
+            conn = init_database(v5_db_path)
+            rows = conn.execute("SELECT version FROM schema_version").fetchall()
+            assert [r[0] for r in rows] == [SCHEMA_VERSION]
+            assert self._count(conn, "emails") == 0
+            conn.close()
+
+    def test_opening_v5_index_clears_indexed_rows(self, v5_db_path: Path):
+        conn = init_database(v5_db_path)
+
+        assert self._count(conn, "emails") == 0
+        assert self._count(conn, "attachments") == 0
+        assert self._count(conn, "sync_state") == 0
+        assert self._count(conn, "failed_index_jobs") == 0
+        # FTS shadow content went with the rows (AFTER DELETE trigger)
+        hits = conn.execute(
+            "SELECT COUNT(*) FROM emails_fts WHERE emails_fts MATCH 'Collapsed'"
+        ).fetchone()[0]
+        assert hits == 0
+        conn.close()
+
+    def test_updates_version(self, v5_db_path: Path):
+        conn = init_database(v5_db_path)
+        version = conn.execute("SELECT version FROM schema_version").fetchone()
+        assert version[0] == SCHEMA_VERSION == 6
+        conn.close()
+
+    def test_runs_once(self, v5_db_path: Path):
+        """Rows synced after the upgrade survive the next open."""
+        init_database(v5_db_path).close()
+        conn = init_database(v5_db_path)
+        conn.execute(
+            "INSERT INTO emails (message_id, account, mailbox) "
+            "VALUES (1, 'acc', 'Ablage/Nebenkosten')"
+        )
+        conn.commit()
+        conn.close()
+
+        conn = init_database(v5_db_path)
+        assert self._count(conn, "emails") == 1
+        conn.close()
+
+    def test_schema_still_usable(self, v5_db_path: Path):
+        conn = init_database(v5_db_path)
+        conn.execute(
+            "INSERT INTO emails (message_id, account, mailbox, subject) "
+            "VALUES (2, 'acc', 'Ablage/Nebenkosten', 'Fresh row')"
+        )
+        hits = conn.execute(
+            "SELECT COUNT(*) FROM emails_fts WHERE emails_fts MATCH 'Fresh'"
+        ).fetchone()[0]
+        assert hits == 1
+        conn.close()
+
+
+class TestMigrationConcurrency:
+    """Every process migrates on open, index writer or not (#107 review).
+    The migration must be atomic and must re-check the version under
+    the write lock, or a reader that saw v5 first wipes the rows a
+    writer has already re-indexed under v6."""
+
+    def _v5(self, tmp_path: Path) -> Path:
+        path = tmp_path / "v5.db"
+        conn = init_database(path)
+        conn.execute("UPDATE schema_version SET version = 5")
+        conn.execute(
+            "INSERT INTO emails (message_id, account, mailbox) "
+            "VALUES (1, 'acc', 'Ablage')"
+        )
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_stale_version_read_does_not_rerun_migration(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from apple_mail_mcp.index import schema
+
+        path = self._v5(tmp_path)
+
+        # Reader B checks the version first and still sees 5 ...
+        reader = schema.create_connection(path)
+        assert schema._schema_version(reader) == 5
+
+        # ... writer A migrates and re-indexes meanwhile ...
+        writer = init_database(path)
+        writer.execute(
+            "INSERT INTO emails (message_id, account, mailbox) "
+            "VALUES (1, 'acc', 'Ablage/Nebenkosten')"
+        )
+        writer.commit()
+
+        # ... then B proceeds on its stale read.
+        schema._migrate_if_needed(reader, stale_version=5)
+
+        rows = writer.execute("SELECT mailbox FROM emails").fetchall()
+        assert [r[0] for r in rows] == ["Ablage/Nebenkosten"]
+        reader.close()
+        writer.close()
+
+    def test_failed_migration_leaves_v5_intact(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from apple_mail_mcp.index import schema
+
+        path = self._v5(tmp_path)
+
+        def boom():
+            raise RuntimeError("crash mid-migration")
+
+        monkeypatch.setattr(schema, "get_schema_sql", boom)
+        with pytest.raises(RuntimeError):
+            init_database(path)
+        monkeypatch.undo()
+
+        conn = sqlite3.connect(path)
+        assert (
+            conn.execute("SELECT version FROM schema_version").fetchone()[0]
+            == 5
+        )
+        assert conn.execute("SELECT mailbox FROM emails").fetchall() == [
+            ("Ablage",)
+        ]
+        conn.close()
 
 
 class TestInsertAttachments:

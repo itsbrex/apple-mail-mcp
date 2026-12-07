@@ -154,11 +154,11 @@ Search emails with automatic FTS5 optimization. Uses the FTS5 index for fast sea
 |-----------|------|---------|-------------|
 | `query` | `string` | *required* | Search term or phrase |
 | `account` | `string?` | `None` | Account filter. `None` = search all (FTS) or default (JXA) |
-| `mailbox` | `string?` | `None` | Mailbox filter. `None` = search all (FTS) or default (JXA) |
+| `mailbox` | `string?` | `None` | Mailbox filter. `None` = search all (FTS) or default (JXA). With the index: full path (`Archive/2025`), parent (`[Gmail]` → its subfolders), or an unambiguous folder name (`2025`); case-insensitive. An ambiguous name raises with the full paths to retry with |
 | `scope` | `string?` | `all` | Search scope (see below) |
 | `limit` | `int?` | `20` | Max results |
 | `offset` | `int?` | `0` | Skip first N results (for pagination) |
-| `exclude_mailboxes` | `list?` | `["Drafts"]` | Mailboxes to exclude (FTS/attachment scopes only) |
+| `exclude_mailboxes` | `list?` | `["Drafts"]` | Mailboxes to exclude (FTS/attachment scopes only). A name excludes every mailbox it matches — full path, folder name, and everything below either |
 | `before` | `string?` | `None` | Only return emails before this date (YYYY-MM-DD) |
 | `after` | `string?` | `None` | Only return emails after this date (YYYY-MM-DD) |
 | `highlight` | `bool?` | `False` | Highlight matching terms in results |
@@ -451,7 +451,8 @@ Read-only JSON snapshot of FTS5 search-index health. Lets clients render an "ind
 | `disk_email_count` | `int?` | Total `.emlx` files on disk (best-effort; `null` if Full Disk Access denied) |
 | `db_size_mb` | `float` | Size of index DB on disk, rounded to 0.01 MB |
 | `capped_mailboxes` | `int` | Number of mailboxes that hit `APPLE_MAIL_INDEX_MAX_EMAILS` cap |
-| `failed_jobs_count` | `int` | Rows in the dead-letter queue (`.emlx` parses that failed) |
+| `failed_jobs_count` | `int` | `.emlx` files whose parse failed |
+| `skipped_files_count` | `int` | Files passed over without an error: over 25 MB, or not a message file |
 | `last_sync` | `string?` | ISO-8601 of last sync, or `null` if never synced |
 | `staleness_hours` | `float?` | Hours since `last_sync`, rounded to 0.01 |
 | `excluded_accounts` | `list[str]` | Account display names hidden via `APPLE_MAIL_INDEX_EXCLUDE_ACCOUNTS` |

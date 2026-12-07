@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import patch
 
 import pytest
 
+from apple_mail_mcp.index.disk import AttachmentInfo, EmlxEmail
 from apple_mail_mcp.index.schema import create_connection, get_schema_sql
 from apple_mail_mcp.index.watcher import PATH_PATTERN, IndexWatcher
 
@@ -196,23 +198,31 @@ class TestPathParsing:
         assert m.group(1) == "9C1979D8-5686-4309-9EE8-1FB7F450F1FE"
         assert m.group(2) == "Inbox"
 
-    def test_handles_nested_mbox(self):
-        """Gmail-style [Gmail].mbox/All Mail.mbox paths.
+    def test_handles_nested_mbox(self, tmp_path: Path):
+        """Gmail-style [Gmail].mbox/All Mail.mbox paths keep the leaf.
 
-        The regex captures up to the first .mbox boundary,
-        so nested mailboxes like [Gmail].mbox/All Mail.mbox
-        capture '[Gmail]' as the mailbox name — this matches
-        how the index stores Gmail mailboxes.
+        Gmail keeps messages in '[Gmail]/All Mail' (#102, #103,
+        verified against a live account), and
+        envelope_direct._resolve_mailbox_rowids matches a stored path
+        by its full value or its last segment, so the leaf name is what
+        makes 'All Mail' addressable. '[Gmail]' alone would merge every
+        Gmail mailbox into one.
         """
-        from apple_mail_mcp.index.watcher import PATH_PATTERN
+        db_path = tmp_path / "w.db"
+        conn = create_connection(str(db_path))
+        conn.executescript(get_schema_sql())
+        conn.execute("INSERT INTO schema_version (version) VALUES (?)", (4,))
+        conn.commit()
+        conn.close()
 
-        m = PATH_PATTERN.search(
-            "/Users/x/Library/Mail/V11/acc"
-            "/[Gmail].mbox/All Mail.mbox"
-            "/Data/1/Messages/100.partial.emlx"
+        result = IndexWatcher(db_path)._parse_path(
+            Path(
+                "/Users/x/Library/Mail/V11/acc"
+                "/[Gmail].mbox/All Mail.mbox"
+                "/Data/1/Messages/100.partial.emlx"
+            )
         )
-        assert m is not None
-        assert m.group(2) == "[Gmail]"
+        assert result == ("acc", "[Gmail]/All Mail", 100)
 
     def test_handles_v11_directory(self):
         """Dynamic version detection: V11 paths should match."""
@@ -260,6 +270,65 @@ class TestPendingLimits:
             )
 
         assert len(watcher._pending_adds) == MAX_PENDING_CHANGES
+
+
+class TestMboxPerLevelPaths:
+    """Each level of a real mailbox hierarchy is its own .mbox (#105)."""
+
+    def _parse(self, tmp_path: Path, raw: str) -> tuple[str, str, int] | None:
+        db_path = tmp_path / "w.db"
+        conn = create_connection(str(db_path))
+        conn.executescript(get_schema_sql())
+        conn.execute("INSERT INTO schema_version (version) VALUES (?)", (4,))
+        conn.commit()
+        conn.close()
+        return IndexWatcher(db_path)._parse_path(Path(raw))
+
+    def test_store_below_a_directory_named_like_the_version(
+        self, tmp_path: Path
+    ):
+        """A store under /Volumes/V2/… has two "/V<digits>/" parts. The
+        watched directory, not the first of them, is where accounts
+        start, or the row key differs from the disk sync's."""
+        mail_dir = tmp_path / "V2" / "Library" / "Mail" / "V10"
+        emlx = mail_dir / "acc" / "INBOX.mbox" / "Data" / "Messages" / "5.emlx"
+        db_path = tmp_path / "w.db"
+        conn = create_connection(str(db_path))
+        conn.executescript(get_schema_sql())
+        conn.close()
+        watcher = IndexWatcher(db_path)
+        watcher._mail_dir = mail_dir
+
+        assert watcher._parse_path(emlx) == ("acc", "INBOX", 5)
+
+    def test_child_keeps_parent_and_leaf(self, tmp_path: Path):
+        # A store UUID sits between the leaf .mbox and Data/.
+        assert self._parse(
+            tmp_path,
+            "/Users/x/Library/Mail/V10/acc/Ablage.mbox/Nebenkosten.mbox"
+            "/E93C0B8E-7306-46F1-9BF5-ADD723DD3190/Data/2/Messages/262370.emlx",
+        ) == ("acc", "Ablage/Nebenkosten", 262370)
+
+    def test_several_levels(self, tmp_path: Path):
+        assert self._parse(
+            tmp_path,
+            "/Users/x/Library/Mail/V10/acc/Ablage.mbox/IHK.mbox"
+            "/IHK Stuttgart.mbox/Data/1/Messages/5.emlx",
+        ) == ("acc", "Ablage/IHK/IHK Stuttgart", 5)
+
+    def test_imap_inbox_prefix(self, tmp_path: Path):
+        # IMAP servers with an INBOX. prefix nest everything below INBOX.mbox.
+        assert self._parse(
+            tmp_path,
+            "/Users/x/Library/Mail/V10/acc/INBOX.mbox/Junk.mbox"
+            "/store-uuid/Data/9/Messages/239389.emlx",
+        ) == ("acc", "INBOX/Junk", 239389)
+
+    def test_flat_mailbox_unchanged(self, tmp_path: Path):
+        assert self._parse(
+            tmp_path,
+            "/Users/x/Library/Mail/V10/acc/INBOX.mbox/Data/1/Messages/123.emlx",
+        ) == ("acc", "INBOX", 123)
 
 
 class TestNestedMailboxRegex:
@@ -581,3 +650,106 @@ class TestRename:
 
         assert _sibling_emlx(Path("/m/7.partial.emlx")) == Path("/m/7.emlx")
         assert _sibling_emlx(Path("/m/7.emlx")) == Path("/m/7.partial.emlx")
+
+
+class TestReindexReplacesExistingRow:
+    """Re-indexing a message must replace its FTS entry and attachments.
+
+    The watcher re-indexes a message it already holds whenever Mail
+    rewrites the .emlx. That goes through INSERT OR REPLACE, which only
+    fires the FTS delete trigger with recursive_triggers on.
+    """
+
+    @staticmethod
+    def _email(content: str, attachment: str) -> EmlxEmail:
+        return EmlxEmail(
+            id=1,
+            subject="Subject",
+            sender="a@example.com",
+            content=content,
+            date_received="2024-01-01T00:00:00+00:00",
+            emlx_path=Path("/fake/1.emlx"),
+            attachments=[
+                AttachmentInfo(attachment, "application/pdf", 1, None)
+            ],
+        )
+
+    @patch("apple_mail_mcp.index.watcher.parse_emlx")
+    def test_reindex_keeps_one_fts_entry(self, mock_parse, watcher_db):
+        db_path, conn = watcher_db
+        watcher = IndexWatcher(db_path)
+        key = ("acct", "INBOX", 1)
+        for content, attachment in (
+            ("oldword123", "a.pdf"),
+            ("newword456", "b.pdf"),
+        ):
+            mock_parse.return_value = self._email(content, attachment)
+            watcher._pending_adds = {key: Path("/fake/1.emlx")}
+            watcher._process_pending()
+        watcher.stop()
+
+        def count(sql: str) -> int:
+            return conn.execute(sql).fetchone()[0]
+
+        assert count("SELECT COUNT(*) FROM emails") == 1
+        assert count("SELECT COUNT(*) FROM emails_fts_docsize") == 1
+        assert (
+            count(
+                "SELECT COUNT(*) FROM emails_fts "
+                "WHERE emails_fts MATCH 'oldword123'"
+            )
+            == 0
+        )
+        filenames = [
+            r[0] for r in conn.execute("SELECT filename FROM attachments")
+        ]
+        assert filenames == ["b.pdf"]
+        conn.execute(
+            "INSERT INTO emails_fts(emails_fts, rank) "
+            "VALUES('integrity-check', 1)"
+        )
+
+
+class TestParserParity:
+    """Watcher and disk sync must derive the same (account, mailbox) for
+    a path — the pair is part of the row key, so a mismatch makes the
+    watcher overwrite or delete another mailbox's row (#107 review)."""
+
+    MAIL_DIR = Path("/Users/x/Library/Mail/V10")
+
+    CASES: ClassVar[list[tuple[str, str | None]]] = [
+        ("acc/INBOX.mbox/Data/1/Messages/1.emlx", "INBOX"),
+        ("acc/[Gmail].mbox/Spam.mbox/Data/1/Messages/2.emlx", "[Gmail]/Spam"),
+        (
+            "acc/Ablage.mbox/Nebenkosten.mbox/E93C0B8E/Data/2/Messages/3.emlx",
+            "Ablage/Nebenkosten",
+        ),
+        ("acc/Work/Projects.mbox/Data/1/Messages/4.emlx", "Work/Projects"),
+        ("acc/Work/Q1.mbox/Data/9/4/Messages/5.partial.emlx", "Work/Q1"),
+        # A mailbox whose real name ends in ".mbox" (one suffix only)
+        ("acc/Reports.mbox.mbox/Data/Messages/6.emlx", "Reports.mbox"),
+        ("acc/A.mbox/Reports.mbox.mbox/Data/Messages/7.emlx", "A/Reports.mbox"),
+        # A plain parent directory named "Data" above the first .mbox
+        ("acc/Data/A.mbox/Data/Messages/8.emlx", "Data/A"),
+        ("acc/Work/Data/X.mbox/Data/1/Messages/9.emlx", "Work/Data/X"),
+        ("acc/A.mbox/B/C.mbox/Data/1/Messages/10.emlx", None),
+    ]
+
+    @pytest.mark.parametrize(("rel", "expected"), CASES)
+    def test_watcher_matches_disk_parser(
+        self, tmp_path: Path, rel: str, expected: str | None
+    ):
+        from apple_mail_mcp.index.disk import _infer_account_mailbox
+
+        db_path = tmp_path / "w.db"
+        create_connection(str(db_path)).close()
+        path = self.MAIL_DIR / rel
+
+        _, disk_mailbox = _infer_account_mailbox(path, self.MAIL_DIR)
+        parsed = IndexWatcher(db_path)._parse_path(path)
+
+        assert parsed is not None
+        assert parsed[0] == "acc"
+        assert parsed[1] == disk_mailbox
+        if expected is not None:
+            assert disk_mailbox == expected

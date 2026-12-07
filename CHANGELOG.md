@@ -60,6 +60,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unchanged. Version mismatches fail before any file is rewritten; regression
   tests exercise the release commit and bundle filename in temporary repos.
 
+## [0.5.3] - 2026-12-01
+
+### Added
+
+- **`apple-mail-mcp status` counts the files it did not index.** A message file over 25 MB, or a file ending in `.emlx` that is not a message, was passed over without a trace: absent from search and absent from every count. Each is now recorded with its reason, and `status` shows `Skipped: N file(s) not indexed`. `sync` reports how many it skipped, and the `index://status` resource has `skipped_files_count`. See [Troubleshooting](docs/troubleshooting.md#skipped-files-skipped-n-files-not-indexed).
+
+### Fixed
+
+- **Nested mailboxes are indexed under their full path.** Every level of a mailbox hierarchy is its own `.mbox` directory, and both path parsers stopped at the first one, so every child collapsed onto its outermost parent: `Ablage/Nebenkosten` was indexed as `Ablage`, and Gmail's `[Gmail]/All Mail`, `[Gmail]/Spam` and `[Gmail]/Trash` all became one mailbox `[Gmail]` — on one reported store 47% of the corpus. `search(mailbox="Nebenkosten")` returned nothing rather than an error. The index now stores full paths (`[Gmail]/Spam`), and the file watcher derives them with the same parser as the disk sync. (#105)
+- **One mailbox resolver for every index lookup.** `search()` (all scopes, highlight, count, attachments) resolves its `mailbox` against the stored paths: exact full path, else the subtree below it (`mailbox="[Gmail]"` keeps working and covers its subfolders), else a bare folder name that only one mailbox has. A name that matches several mailboxes raises with copyable candidates — `Ambiguous mailbox "Ablage" — specify one of: mailbox="Ablage/Nebenkosten", mailbox="Archive/Ablage"` — instead of silently picking or merging. `exclude_mailboxes` never stops at the first rule that matches: it excludes the union of exact, subtree and folder-name matches (`"Drafts"` also drops `[Gmail]/Drafts`), resolved inside the query itself so mail arriving mid-search cannot slip past it. Lookups that pin down one message (`get_email`, `get_email_attachment`, stale-entry cleanup) never expand to a subtree, and compare case-insensitively now, as search already did. Folder names in that error never include excluded accounts. (#107)
+- **A mailbox name resolves the same way while the index is filling.** A sync records every mailbox it found on disk before it stores the first message, so `mailbox="INBOX"` means `INBOX` even while its messages are still being indexed, and an empty mailbox is not mistaken for a nested one of the same name.
+- **A message ID settles a folder name that several mailboxes share.** `get_email(42, mailbox="Archive")` finds the message when only one `Archive` holds it, and raises the ambiguity error, naming those mailboxes alone, when more than one does.
+- **An index from before schema v2, or one without a version row, upgrades.** It failed on every start with `duplicate column name`.
+- **The file watcher keys messages correctly when the Mail store sits below a directory named like `V2`.**
+- **The permission error names the app that needs Full Disk Access.** It said "Grant Full Disk Access to Terminal" even when an MCP client had started the server; it now says to grant it to the app that runs the process. `index` and `sync` say "the terminal app you are using" where they said Terminal. (#124)
+- **Non-ASCII mailbox names match as typed.** macOS stores mailbox names decomposed (NFD) while callers type them composed (NFC), so a byte-exact compare missed names like `Gelöschte Objekte` or `Çöp kutusu`. The resolver and the `get_emails()` fast path normalize both sides. (#120)
+- **A subject or sender folded over several lines is stored as one line.** The line breaks of the fold used to stay in the indexed text.
+- **Attachment names written as encoded words are decoded.** `filename="=?UTF-8?B?…?="` is listed, searched and retrieved by its readable name.
+
+### Changed
+
+- **New icon and header.** A letter with one highlighted line in an open envelope. It is the icon of the Claude Desktop bundle, the logo and favicon of the docs site, and the header of the README and of link previews.
+- **A sync with nothing to do no longer lists every message file.** A sync records the modification time of each folder of message files and next time lists only the folders where it has moved, which is where a message was added, removed or renamed. On a store of 200,000 messages a no-change sync takes about 0.06 s; listing the files alone took about 5 s. `apple-mail-mcp sync --full` lists every folder, and also retries files that could not be indexed: such a file is otherwise looked at again when its folder next changes, not on every sync. The first sync after upgrading lists everything once. (#84)
+- **Schema v6 re-indexes on upgrade.** Rows indexed before the fix hold collapsed mailbox names, which yields silently wrong search results. The first sync that can read `~/Library/Mail` clears the index and rebuilds it from disk, atomically and only once however many processes have the index open. A process that cannot sync, such as a server without Full Disk Access or a CLI `search`, leaves the index as it is. Searches are incomplete until that sync finishes. Restart every MCP client after upgrading: a 0.5.2 server left running does not know about full paths.
+- **`exclude_mailboxes` leaves nested mailboxes out of the index too.** The default `["Drafts"]` now also skips `[Gmail]/Drafts` when indexing, by the same rule search uses to hide it, ignoring case. The index only skipped a top-level mailbox of exactly that name.
+- **HTML mail is indexed the way it reads.** Each paragraph, list item, table cell and line break is a line of its own, and text inside inline formatting such as bold or a link stays on the line around it. A word split by formatting (`un<i>believ</i>able`) is indexed as one word, where it used to be three. Line breaks inside `<pre>` are kept; other runs of whitespace become one space.
+- **A text file sent as an attachment is no longer part of the message body.** A `text/plain` or `text/html` part marked as an attachment is listed with the attachments only.
+
 ## [0.5.2] - 2026-11-30
 
 ### Added

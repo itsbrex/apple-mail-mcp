@@ -17,7 +17,7 @@ src/apple_mail_mcp/
 ├── executor.py         # run_jxa(), execute_with_core(), execute_query()
 ├── index/              # FTS5 search index module
 │   ├── __init__.py     # Exports IndexManager
-│   ├── schema.py       # SQLite schema v5 (DLQ + attachments)
+│   ├── schema.py       # SQLite schema v6 (full mailbox paths, DLQ + attachments)
 │   ├── lock.py         # IndexLock — cross-process single-writer flock (#106)
 │   ├── accounts.py     # AccountMap — account name↔UUID cache
 │   ├── envelope_direct.py  # Direct Envelope Index SQLite reads (get_emails fast path)
@@ -25,6 +25,7 @@ src/apple_mail_mcp/
 │   ├── disk.py         # .emlx reading + get_disk_inventory()
 │   ├── sync.py         # Disk-based state reconciliation
 │   ├── search.py       # FTS5 search functions
+│   ├── mailbox_resolver.py  # Mailbox name → stored full path(s) (#107)
 │   └── watcher.py      # Real-time file watcher
 └── jxa/
     ├── __init__.py     # Exports MAIL_CORE_JS
@@ -54,7 +55,7 @@ src/apple_mail_mcp/
 
 | URI | Purpose | MIME |
 |-----|---------|------|
-| `index://status` | Read-only JSON snapshot of FTS5 index health: `email_count`, `mailbox_count`, `attachment_count`, `disk_email_count`, `db_size_mb`, `capped_mailboxes`, `failed_jobs_count`, `last_sync`, `staleness_hours`. Lets MCP clients assess index state without invoking a tool. | `application/json` |
+| `index://status` | Read-only JSON snapshot of FTS5 index health: `email_count`, `mailbox_count`, `attachment_count`, `disk_email_count`, `db_size_mb`, `capped_mailboxes`, `failed_jobs_count`, `skipped_files_count`, `last_sync`, `staleness_hours`. Lets MCP clients assess index state without invoking a tool. | `application/json` |
 
 ### get_emails() Filters
 
@@ -133,10 +134,10 @@ Server startup → IndexManager.sync_updates()
                         ↓
          sync.sync_from_disk(conn, mail_dir)
                         ↓
-    disk.get_disk_inventory() → walk filesystem
-    sync.get_db_inventory()   → query SQLite
+    disk.walk_message_dirs() → list the message folders whose
+                               modification time moved (disk_dirs)
                         ↓
-              Calculate diff: NEW, DELETED, MOVED
+    Compare the listed files with the index: NEW, DELETED, MOVED
                         ↓
     NEW → parse_emlx() → INSERT
     DELETED → DELETE from DB
@@ -182,7 +183,7 @@ headers. JXA strategies read recipients via `MailCore.getRecipients()`.
 
 ## FTS5 Search Index
 
-### Database Schema (v5)
+### Database Schema (v6)
 
 ```sql
 -- Email content cache
@@ -232,6 +233,14 @@ CREATE TABLE sync_state (
     message_count INTEGER DEFAULT 0,
     PRIMARY KEY(account, mailbox)
 );
+
+-- Message folders as the last sync left them (#84). A sync lists only
+-- folders whose modification time or indexed row count has changed.
+CREATE TABLE disk_dirs (
+    path TEXT PRIMARY KEY,
+    mtime_ns INTEGER NOT NULL,
+    indexed INTEGER NOT NULL          -- rows indexed for the folder
+) WITHOUT ROWID;
 
 -- Dead letter queue for `.emlx` parse failures (added v5).
 -- Populated by the watcher and disk-sync paths so operators can
@@ -289,7 +298,9 @@ from apple_mail_mcp.index.disk import (
     EmlxParseError,           # .cause holds the original exception
     scan_all_emails,          # Iterator over all emails (with content)
     get_disk_inventory,       # Fast walk, NO content parsing → dict
-    iter_disk_inventory,      # Streaming variant → generator (added v0.3.0)
+    iter_disk_inventory,      # Streaming variant → generator
+    walk_message_dirs,        # The walk itself, one folder at a time;
+                              # an `unchanged` test skips folders (#84)
 )
 
 # Fast inventory (for sync)
@@ -451,6 +462,7 @@ apple-mail-mcp --watch      # Run with real-time index updates
 apple-mail-mcp init         # Write a commented config.toml template
 apple-mail-mcp index        # Build search index from disk
 apple-mail-mcp sync         # Apply what changed since the last sync
+apple-mail-mcp sync --full  # Same, listing every message folder
 apple-mail-mcp status       # Show index statistics
 apple-mail-mcp rebuild      # Force rebuild index
 apple-mail-mcp search       # Search emails (JSON output)

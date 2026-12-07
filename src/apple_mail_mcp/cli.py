@@ -434,7 +434,7 @@ def index(
     Reads .emlx files directly from ~/Library/Mail/V10/ for fast indexing.
     This is much faster than fetching via JXA (~30x faster).
 
-    IMPORTANT: Requires Full Disk Access permission for Terminal.
+    IMPORTANT: Requires Full Disk Access for the terminal app you run it in.
     Grant access in System Settings → Privacy & Security → Full Disk Access.
     """
     from .index import IndexManager
@@ -494,8 +494,12 @@ def index(
                 "  2. Privacy & Security → Full Disk Access",
                 file=sys.stderr,
             )
-            print("  3. Add and enable Terminal.app", file=sys.stderr)
-            print("  4. Restart terminal and try again", file=sys.stderr)
+            print(
+                "  3. Add and enable the terminal app you are using "
+                "(Terminal, iTerm, …)",
+                file=sys.stderr,
+            )
+            print("  4. Restart it and try again", file=sys.stderr)
             sys.exit(1)
 
         except FileNotFoundError as e:
@@ -513,14 +517,24 @@ def cli_sync(
         bool,
         cyclopts.Parameter(name=["--verbose", "-v"], help="Show progress"),
     ] = False,
+    full: Annotated[
+        bool,
+        cyclopts.Parameter(
+            name="--full",
+            help="List every message folder, not only the changed ones",
+        ),
+    ] = False,
 ) -> None:
     """
     Bring the search index up to date with the mail on disk.
 
     Applies what changed since the last sync — new, deleted and moved
     messages — which takes seconds where `index` re-reads every message.
+    It lists only the message folders whose modification time has moved
+    since the last sync. `--full` lists all of them, which also retries
+    files that could not be indexed before.
 
-    IMPORTANT: Requires Full Disk Access permission for Terminal.
+    IMPORTANT: Requires Full Disk Access for the terminal app you run it in.
     Grant access in System Settings → Privacy & Security → Full Disk Access.
     """
     from .index import IndexManager
@@ -547,7 +561,8 @@ def cli_sync(
 
         try:
             changes = manager.sync_updates(
-                progress_callback=progress if verbose else None
+                progress_callback=progress if verbose else None,
+                full=full,
             )
         except Exception as e:
             print(f"\n✗ Error: {e}", file=sys.stderr)
@@ -581,6 +596,12 @@ def cli_sync(
             print(
                 f"✓ Synced in {elapsed}: {result.added:,} added, "
                 f"{result.deleted:,} deleted, {result.moved:,} moved"
+            )
+        if result is not None and result.skipped:
+            print(
+                f"  {result.skipped:,} file(s) skipped (over 25 MB, or "
+                "not a message file) — see 'Skipped' in "
+                "'apple-mail-mcp status'"
             )
         if result is not None and result.errors:
             print(
@@ -640,6 +661,11 @@ def status(
     print(f"Database:     {_format_size(stats.db_size_mb)}")
     if stats.failed_jobs_count > 0:
         print(f"Failed parse: {stats.failed_jobs_count:,} (.emlx files in DLQ)")
+    if stats.skipped_files_count > 0:
+        print(
+            f"Skipped:      {stats.skipped_files_count:,} file(s) not "
+            "indexed (over 25 MB, or not a message file)"
+        )
     if stats.capped_mailboxes > 0:
         print(
             f"Capped:       {stats.capped_mailboxes} mailbox(es) at"

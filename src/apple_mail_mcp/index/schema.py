@@ -14,10 +14,12 @@ import os
 import sqlite3
 from pathlib import Path
 
+from .mailbox_resolver import register_sql_functions
+
 logger = logging.getLogger(__name__)
 
 # Current schema version for migrations
-SCHEMA_VERSION = 5  # Bumped for failed_index_jobs (DLQ) support
+SCHEMA_VERSION = 6  # Bumped to re-index full nested mailbox paths (#105)
 
 # Default PRAGMAs for all connections (centralized to avoid drift)
 DEFAULT_PRAGMAS = {
@@ -25,6 +27,12 @@ DEFAULT_PRAGMAS = {
     "synchronous": "NORMAL",  # Good balance of safety and speed
     "busy_timeout": 5000,  # Wait up to 5s for locks
     "foreign_keys": "ON",  # Required for ON DELETE CASCADE
+    # INSERT OR REPLACE removes the conflicting row without firing its
+    # DELETE trigger unless this is on. emails_fts is an external-content
+    # table kept in step only by those triggers, so every re-index of an
+    # existing message would otherwise leave its old tokens behind.
+    # Side effect: a trigger that writes back to `emails` would recurse.
+    "recursive_triggers": "ON",
 }
 
 # Centralized SQL for email insertion (used by manager, sync, watcher)
@@ -161,12 +169,34 @@ def create_connection(db_path: Path) -> sqlite3.Connection:
     for pragma, value in DEFAULT_PRAGMAS.items():
         conn.execute(f"PRAGMA {pragma}={value}")
 
+    register_sql_functions(conn)
+
     return conn
+
+
+# Message directories as the last sync left them (#84). A directory's
+# modification time moves when a file is added to it, removed from it
+# or renamed in it, so a sync lists only the directories whose time has
+# moved and takes the rest from the index. ``indexed`` is how many rows
+# the index held for the directory at that moment: a different count
+# later means the two have drifted and the directory is listed again.
+# The row with an empty path keeps the per-mailbox cap the sync ran
+# with.
+DISK_DIRS_SQL = """
+CREATE TABLE IF NOT EXISTS disk_dirs (
+    path TEXT PRIMARY KEY,
+    mtime_ns INTEGER NOT NULL,
+    indexed INTEGER NOT NULL
+) WITHOUT ROWID;
+"""
 
 
 def get_schema_sql() -> str:
     """Return the complete schema creation SQL."""
-    return """
+    return _SCHEMA_SQL + DISK_DIRS_SQL
+
+
+_SCHEMA_SQL = """
 -- Schema version tracking
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER PRIMARY KEY
@@ -271,12 +301,16 @@ CREATE INDEX IF NOT EXISTS idx_failed_jobs_mailbox
 """
 
 
-def init_database(db_path: Path) -> sqlite3.Connection:
+def init_database(db_path: Path, migrate: bool = True) -> sqlite3.Connection:
     """
     Initialize the database with schema, creating parent directories if needed.
 
     Args:
         db_path: Path to the SQLite database file
+        migrate: Bring an index with an older schema up to date. The
+            upgrade clears the index, so a caller that will not refill
+            it passes False and gets the index as it is; the process
+            that syncs calls :func:`migrate_database` first.
 
     Returns:
         Open database connection with check_same_thread=False for thread safety
@@ -305,35 +339,112 @@ def init_database(db_path: Path) -> sqlite3.Connection:
                 "Could not set secure permissions on %s: %s", db_path, e
             )
 
-    # Check current schema version
-    sql = "SELECT name FROM sqlite_master "
-    sql += "WHERE type='table' AND name='schema_version'"
-    cursor = conn.execute(sql)
-    if cursor.fetchone() is None:
-        # Fresh database - create schema
+    # Lock-free fast path: an up-to-date index needs no write lock.
+    version = _schema_version(conn)
+    if version is None or (migrate and version < SCHEMA_VERSION):
+        _migrate_if_needed(conn, stale_version=version, migrate=migrate)
+    elif version < SCHEMA_VERSION:
         logger.info(
-            "Creating fresh database schema (version %d)", SCHEMA_VERSION
+            "Index is at schema %d; the next sync upgrades it to %d",
+            version,
+            SCHEMA_VERSION,
         )
-        conn.executescript(get_schema_sql())
-        conn.execute(
-            "INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,)
-        )
-        conn.commit()
-    else:
-        # Check for migrations
-        cursor = conn.execute("SELECT version FROM schema_version LIMIT 1")
-        row = cursor.fetchone()
-        current_version = row[0] if row else 0
-
-        if current_version < SCHEMA_VERSION:
-            logger.info(
-                "Migrating database from version %d to %d",
-                current_version,
-                SCHEMA_VERSION,
-            )
-            _run_migrations(conn, current_version, SCHEMA_VERSION)
 
     return conn
+
+
+def migrate_database(conn: sqlite3.Connection) -> bool:
+    """Bring an open index up to the current schema.
+
+    Called by the process that is about to read the Mail store, once
+    it knows it can: the upgrade clears the index, and only that
+    process fills it again.
+
+    Returns:
+        True if the schema was upgraded, False if it was current.
+    """
+    version = _schema_version(conn)
+    if version is not None and version >= SCHEMA_VERSION:
+        return False
+    _migrate_if_needed(conn, stale_version=version)
+    return True
+
+
+def _schema_version(conn: sqlite3.Connection) -> int | None:
+    """Stored schema version; None for a database without a schema."""
+    cursor = conn.execute(
+        "SELECT name FROM sqlite_master "
+        "WHERE type='table' AND name='schema_version'"
+    )
+    if cursor.fetchone() is None:
+        return None
+    row = conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+    return row[0] if row else 0
+
+
+def _migrate_if_needed(
+    conn: sqlite3.Connection,
+    stale_version: int | None,
+    migrate: bool = True,
+) -> None:
+    """Create or migrate the schema atomically under the write lock.
+
+    ``stale_version`` was read without a lock and may be outdated by
+    the time the lock is held: re-read it, or a process that saw the
+    old version first would replay the upgrade over rows another one
+    has already re-indexed. Whoever comes first does the work; everyone
+    else waits on busy_timeout (the step takes well under a second) and
+    then finds nothing to do.
+
+    With ``migrate`` False only a missing schema is created; an older
+    one is left for the process that syncs.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        version = _schema_version(conn)
+        if version is None:
+            logger.info(
+                "Creating fresh database schema (version %d)", SCHEMA_VERSION
+            )
+            _execute_script(conn, get_schema_sql())
+            conn.execute(
+                "INSERT INTO schema_version (version) VALUES (?)",
+                (SCHEMA_VERSION,),
+            )
+        elif version < SCHEMA_VERSION and migrate:
+            logger.info(
+                "Migrating database from version %d to %d",
+                version,
+                SCHEMA_VERSION,
+            )
+            _run_migrations(conn, version, SCHEMA_VERSION)
+        elif stale_version is not None and version >= SCHEMA_VERSION:
+            logger.debug(
+                "Schema already migrated to %d by another process", version
+            )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def _execute_script(conn: sqlite3.Connection, script: str) -> None:
+    """Run a multi-statement script inside the current transaction.
+
+    ``executescript()`` would COMMIT first, which splits a migration
+    into separately committed halves — a crash between DROP and CREATE
+    then leaves an index without tables.
+    """
+    statement = ""
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            statement = ""
+    if statement.strip():
+        # A last statement without ";" still runs (truly incomplete
+        # SQL raises) instead of silently dropping out of a migration.
+        conn.execute(statement)
 
 
 def _run_migrations(
@@ -347,98 +458,43 @@ def _run_migrations(
         from_version: Current schema version
         to_version: Target schema version
     """
-    if from_version < 2:
-        # Migration from v1 to v2: Change from id-as-primary-key to composite
-        # This requires rebuilding the table since SQLite doesn't support
-        # changing primary keys
-        logger.warning(
-            "Schema migration v1→v2 requires rebuild. "
-            "Run 'apple-mail-mcp rebuild' to re-index."
-        )
-
-        # Drop old tables and recreate
-        conn.executescript("""
+    if from_version < 6:
+        # Mailbox values are full paths ("Ablage/Nebenkosten", #105).
+        # Rows from an older schema collapsed nested mailboxes onto
+        # their outermost parent, which yields silently wrong search
+        # results rather than visibly stale ones. Clear them; the sync
+        # that follows repopulates from disk. sync_state and the DLQ
+        # carry the same collapsed names. Every older schema takes this
+        # one step: its tables are dropped whole, so there is nothing
+        # for per-version column changes to preserve.
+        logger.info("Migrating schema v5→v6: clearing rows for re-index")
+        # Drop and recreate rather than DELETE: the per-row FTS delete
+        # trigger takes seconds on a large index, a drop ~0.1s.
+        _execute_script(
+            conn,
+            """
+            DROP TABLE IF EXISTS attachments;
             DROP TABLE IF EXISTS emails_fts;
             DROP TABLE IF EXISTS emails;
             DROP TABLE IF EXISTS sync_state;
-        """)
-
-        # Recreate with new schema
-        conn.executescript(get_schema_sql())
-
-    if from_version < 3:
-        # Migration from v2 to v3: Add emlx_path column for disk-first sync
-        logger.info("Migrating schema v2→v3: adding emlx_path column")
-
-        # Add the new column (nullable, so existing rows get NULL)
-        conn.execute("ALTER TABLE emails ADD COLUMN emlx_path TEXT")
-
-        # Add index for efficient path lookups
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_emails_path ON emails(emlx_path)"
+            DROP TABLE IF EXISTS failed_index_jobs;
+            DROP TABLE IF EXISTS disk_dirs;
+        """,
         )
-
-        logger.info(
-            "Migration v2→v3 complete. Run 'apple-mail-mcp rebuild' "
-            "to populate emlx_path for existing emails."
-        )
-
-    if from_version < 4:
-        # Migration from v3 to v4: Add attachment support
-        logger.info("Migrating schema v3→v4: adding attachment support")
-
-        # Add attachment_count to emails (nullable default 0)
-        conn.execute(
-            "ALTER TABLE emails ADD COLUMN attachment_count INTEGER DEFAULT 0"
-        )
-
-        # Create attachments table
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS attachments (
-                rowid INTEGER PRIMARY KEY AUTOINCREMENT,
-                email_rowid INTEGER NOT NULL
-                    REFERENCES emails(rowid) ON DELETE CASCADE,
-                filename TEXT NOT NULL,
-                mime_type TEXT,
-                file_size INTEGER,
-                content_id TEXT
-            );
-            CREATE INDEX IF NOT EXISTS idx_attachments_email
-                ON attachments(email_rowid);
-            CREATE INDEX IF NOT EXISTS idx_attachments_filename
-                ON attachments(filename);
-        """)
-
-        logger.info("Migration v3→v4 complete.")
+        _execute_script(conn, get_schema_sql())
+        # An index older than v2, or one whose version row went
+        # missing, has no row for the UPDATE below to change.
+        conn.execute("DELETE FROM schema_version")
+        conn.execute("INSERT INTO schema_version (version) VALUES (0)")
+        logger.info("Migration v5→v6 complete.")
         import sys
 
         print(
-            "\n⚠ Upgraded to schema v4 (attachment support).\n"
-            "  Run 'apple-mail-mcp rebuild' to populate attachment\n"
-            "  metadata for existing emails. Without this, attachment\n"
-            "  search and get_attachment will only work for newly\n"
-            "  indexed emails.\n",
+            "\n⚠ Upgraded to schema v6 (full paths for nested mailboxes).\n"
+            "  The index was cleared and the sync now running rebuilds it —\n"
+            "  searches return partial results until it completes.\n",
             file=sys.stderr,
         )
-
-    if from_version < 5:
-        # Migration from v4 to v5: Add failed_index_jobs (DLQ) table
-        logger.info("Migrating schema v4→v5: adding failed_index_jobs table")
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS failed_index_jobs (
-                emlx_path TEXT PRIMARY KEY,
-                account TEXT NOT NULL,
-                mailbox TEXT NOT NULL,
-                error_type TEXT NOT NULL,
-                error_message TEXT NOT NULL,
-                first_seen TEXT DEFAULT (datetime('now')),
-                last_seen TEXT DEFAULT (datetime('now')),
-                attempt_count INTEGER DEFAULT 1
-            );
-            CREATE INDEX IF NOT EXISTS idx_failed_jobs_mailbox
-                ON failed_index_jobs(account, mailbox);
-        """)
-        logger.info("Migration v4→v5 complete.")
 
     conn.execute("UPDATE schema_version SET version = ?", (to_version,))
     conn.commit()
@@ -452,6 +508,38 @@ def rebuild_fts_index(conn: sqlite3.Connection) -> None:
     """
     conn.execute("INSERT INTO emails_fts(emails_fts) VALUES('rebuild')")
     conn.commit()
+
+
+def repair_fts_index(conn: sqlite3.Connection) -> bool:
+    """
+    Rebuild the FTS index if its document count differs from ``emails``.
+
+    Indexes written before ``recursive_triggers`` was enabled keep the
+    tokens of every row that INSERT OR REPLACE overwrote. Those entries
+    never surface (the join to ``emails`` drops them) but they inflate
+    the index, skew BM25 statistics, and fail FTS5's content check.
+    FTS5 keeps one document-size row per indexed document, so comparing
+    that count with ``emails`` detects the drift in one cheap query; the
+    rebuild then runs once and the counts stay equal.
+
+    Returns:
+        True if the index was rebuilt, False if it was already in step.
+    """
+    fts_docs, emails = conn.execute(
+        "SELECT (SELECT COUNT(*) FROM emails_fts_docsize), "
+        "(SELECT COUNT(*) FROM emails)"
+    ).fetchone()
+    if fts_docs == emails:
+        return False
+
+    logger.warning(
+        "Search index out of step with emails (%d entries for %d rows); "
+        "rebuilding it once",
+        fts_docs,
+        emails,
+    )
+    rebuild_fts_index(conn)
+    return True
 
 
 def optimize_fts_index(conn: sqlite3.Connection) -> None:

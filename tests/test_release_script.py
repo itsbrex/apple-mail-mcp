@@ -31,6 +31,7 @@ def release_repo(tmp_path: Path):
         "scripts/release.sh",
         "plugin/start.sh",
         "mcpb/build.sh",
+        "mcpb/icon.png",
     ):
         target = repo / file
         target.parent.mkdir(parents=True, exist_ok=True)

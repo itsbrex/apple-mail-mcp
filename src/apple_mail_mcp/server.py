@@ -1002,6 +1002,8 @@ async def get_email(
         raise ValueError(f"Email {message_id} not found.")
     resolved_mailbox = _resolve_mailbox(mailbox)
 
+    from .index.mailbox_resolver import AmbiguousMailboxError
+
     def _enrich_attachments(result: dict) -> EmailFull:
         """Replace JXA attachments with richer index data when available."""
         try:
@@ -1020,7 +1022,7 @@ async def get_email(
     # Stale-entry detection: if find_email_path returns a path but the file
     # is gone (deleted/moved between syncs), capture the (account, mailbox)
     # for cleanup outside the broad except block.
-    stale_index_entry: tuple[str | None, str | None] | None = None
+    stale_index_entry: tuple[str | None, str | None, set[str]] | None = None
     try:
         manager = _get_index_manager()
         if manager.has_index():
@@ -1042,7 +1044,10 @@ async def get_email(
             excluded_uuids = acct_map.names_to_uuids(excluded_names)
 
             emlx_path = manager.find_email_path(
-                message_id, account=idx_acct, mailbox=mailbox
+                message_id,
+                account=idx_acct,
+                mailbox=mailbox,
+                exclude_accounts=excluded_uuids,
             )
             if emlx_path:
                 # A stale index row (account excluded after indexing,
@@ -1080,8 +1085,10 @@ async def get_email(
                         }
                         return _enrich_attachments(result)
                 else:
-                    stale_index_entry = (idx_acct, mailbox)
-    except _AccountHiddenError:
+                    stale_index_entry = (idx_acct, mailbox, excluded_uuids)
+    except (_AccountHiddenError, AmbiguousMailboxError):
+        # Ambiguous mailbox: a caller error with a copyable fix — the
+        # JXA cascade below could only hide it behind a full scan.
         raise
     except Exception:
         logger.debug(
@@ -1095,11 +1102,16 @@ async def get_email(
     # would also fail (the message is gone from Mail.app), with Strategy 3
     # eating its full timeout before doing so.
     if stale_index_entry is not None:
-        stale_acct, stale_mb = stale_index_entry
+        stale_acct, stale_mb, stale_excluded = stale_index_entry
         try:
             manager = _get_index_manager()
+            # The same exclusions the lookup used: a name the lookup
+            # resolved must resolve the same way for the cleanup.
             deleted = manager.delete_email(
-                message_id, account=stale_acct, mailbox=stale_mb
+                message_id,
+                account=stale_acct,
+                mailbox=stale_mb,
+                exclude_accounts=stale_excluded,
             )
             logger.info(
                 "Cleaned %d stale index entry/entries for message %s",
@@ -1145,7 +1157,10 @@ async def get_email(
             excluded_uuids = acct_map.names_to_uuids(_excluded_account_names())
 
             location = manager.find_email_location(
-                message_id, account=idx_acct, mailbox=idx_mb
+                message_id,
+                account=idx_acct,
+                mailbox=idx_mb,
+                exclude_accounts=excluded_uuids,
             )
             if location:
                 idx_account, idx_mailbox = location
@@ -1270,7 +1285,10 @@ async def _resolve_emlx_path(
         idx_acct = acct_map.name_to_uuid(account) or account
 
     emlx_path = manager.find_email_path(
-        message_id, account=idx_acct, mailbox=mailbox
+        message_id,
+        account=idx_acct,
+        mailbox=mailbox,
+        exclude_accounts=excluded_uuids,
     )
     if not emlx_path:
         raise ValueError(f"Email {message_id} not found in index.")
@@ -1482,7 +1500,11 @@ async def search(
         query: Search keywords (2-3 specific terms work best).
             Do NOT use long natural-language phrases.
         account: Filter to specific account name (optional).
-        mailbox: Filter to specific mailbox (optional).
+        mailbox: Filter to specific mailbox (optional). A full path
+            ("Archive/2025"), a parent holding no mail itself
+            ("[Gmail]" searches its subfolders), or a bare folder
+            name ("2025") if only one mailbox has it.
+            Case-insensitive.
         scope: Where to search:
             - "all": Subject + sender + body (default, recommended)
             - "subject": Subject line only
@@ -1491,7 +1513,9 @@ async def search(
             - "attachments": Attachment filenames
         limit: Maximum results (default: 20)
         offset: Skip first N results for pagination (default: 0)
-        exclude_mailboxes: Mailboxes to exclude (default: ["Drafts"])
+        exclude_mailboxes: Mailboxes to exclude (default: ["Drafts"]).
+            A name excludes every mailbox it matches — full path,
+            folder name, and everything below either.
         before: Exclude emails on/after this date (YYYY-MM-DD).
         after: Include only emails on/after this date (YYYY-MM-DD).
         highlight: Wrap matched terms in **markers** in subject
@@ -1519,7 +1543,9 @@ async def search(
         raise instead, naming the index path and how to build it.
 
     Raises:
-        ValueError: Index required for this scope and not built.
+        ValueError: Index required for this scope and not built, or
+            mailbox names a folder that exists in several places —
+            the message lists the full paths to retry with.
         RuntimeError: Index exists but could not be queried.
 
     Examples:
@@ -1643,6 +1669,8 @@ async def search(
     # Try FTS5 index for all searchable scopes
     if scope in ("all", "body", "subject", "sender"):
         if indexed:
+            from .index.mailbox_resolver import AmbiguousMailboxError
+
             # Translate friendly name → UUID for index lookup
             acct_map = _get_account_map()
             await acct_map.ensure_loaded()
@@ -1677,6 +1705,10 @@ async def search(
                     offset=offset,
                     highlight=highlight,
                 )
+            except AmbiguousMailboxError:
+                # A bad argument, not a broken index: keep the copyable
+                # candidates and skip the rebuild advice.
+                raise
             except Exception as e:
                 raise RuntimeError(_search_index_error(manager, e)) from e
             return _maybe_hint(
@@ -2607,6 +2639,7 @@ async def index_status() -> str:
             "db_size_mb": round(stats.db_size_mb, 2),
             "capped_mailboxes": stats.capped_mailboxes,
             "failed_jobs_count": stats.failed_jobs_count,
+            "skipped_files_count": stats.skipped_files_count,
             "last_sync": (
                 stats.last_sync.isoformat() if stats.last_sync else None
             ),

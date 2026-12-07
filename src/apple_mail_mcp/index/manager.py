@@ -14,6 +14,7 @@ Thread Safety:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sqlite3
 import threading
@@ -28,17 +29,25 @@ from ..config import (
     get_index_path,
     get_index_staleness_hours,
 )
+from .mailbox_resolver import (
+    AmbiguousMailboxError,
+    resolve_exact,
+    resolve_for_identity,
+)
 from .schema import (
+    DISK_DIRS_SQL,
     INSERT_EMAIL_SQL,
     init_database,
     insert_attachments,
+    migrate_database,
     optimize_fts_index,
     rebuild_fts_index,
+    repair_fts_index,
 )
 from .search import SearchResult  # Re-use, don't duplicate
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from .sync import SyncResult
     from .watcher import IndexWatcher
@@ -59,6 +68,8 @@ class IndexStats:
     attachment_count: int = 0
     disk_email_count: int | None = None
     failed_jobs_count: int = 0
+    # Files passed over as too large or not a message file
+    skipped_files_count: int = 0
     excluded_accounts: list[str] = field(default_factory=list)
 
 
@@ -113,6 +124,7 @@ class IndexManager:
         # (build/sync/watcher). Lets JXA-free paths like the disk
         # email count honor exclusions without their own JXA call.
         self._exclude_account_uuids: set[str] = set()
+        self._exclusions_resolved = False
         # Why the most recent sync_updates() could not read the Mail
         # store, or None if it ran (#110). "permission" = Full Disk
         # Access denied; "missing" = Mail directory not found. A
@@ -130,7 +142,81 @@ class IndexManager:
         from .accounts import resolve_excluded_account_uuids
 
         self._exclude_account_uuids = resolve_excluded_account_uuids()
+        self._exclusions_resolved = True
         return self._exclude_account_uuids
+
+    def _mailbox_clause(
+        self,
+        conn: sqlite3.Connection,
+        mailbox: str,
+        account: str | None,
+        column: str = "mailbox",
+        exclude_accounts: Iterable[str] | None = None,
+        message_id: int | None = None,
+    ) -> tuple[str, list[str]]:
+        """WHERE fragment pinning ``column`` to the stored path(s) of
+        ``mailbox``, resolved with identity semantics (exact → leaf,
+        never a subtree — see :mod:`.mailbox_resolver`).
+
+        A leaf that several mailboxes share is settled by
+        ``message_id`` where one is given: the name is ambiguous only
+        if that message sits in more than one of them.
+
+        Raises:
+            AmbiguousMailboxError: ``mailbox`` is a leaf of several
+                paths and ``message_id`` does not single one out.
+        """
+        # Resolve exclusions on first use rather than trusting the
+        # cache: an index-passive server never runs build/sync/watcher,
+        # so the cache stays empty and an ambiguity error would name a
+        # hidden account's folders. Server tools load the AccountMap
+        # first, so this costs no extra JXA call there.
+        excluded = set(
+            self._exclude_account_uuids
+            if self._exclusions_resolved
+            else self._resolve_exclusions()
+        )
+        # Callers that resolved exclusions themselves (the server) pass
+        # them too: a failed lazy resolution above degrades to "nothing
+        # excluded" and must not be the only line of defense.
+        excluded.update(exclude_accounts or ())
+        try:
+            paths = resolve_for_identity(
+                conn, mailbox, account=account, exclude_accounts=excluded
+            )
+        except AmbiguousMailboxError as ambiguous:
+            if message_id is None:
+                raise
+            paths = self._mailboxes_holding(
+                conn, message_id, ambiguous.paths, account, excluded
+            )
+            if len(paths) > 1:
+                raise AmbiguousMailboxError(mailbox, paths) from None
+        # An empty "IN ()" is false in SQLite: unknown → no rows.
+        placeholders = ", ".join("?" for _ in paths)
+        return f"{column} IN ({placeholders})", paths
+
+    @staticmethod
+    def _mailboxes_holding(
+        conn: sqlite3.Connection,
+        message_id: int,
+        candidates: list[str],
+        account: str | None,
+        excluded: set[str],
+    ) -> list[str]:
+        """Which of ``candidates`` hold a row for ``message_id``."""
+        sql = (
+            "SELECT DISTINCT mailbox FROM emails WHERE message_id = ? "
+            f"AND mailbox IN ({', '.join('?' for _ in candidates)})"
+        )
+        params: list = [message_id, *candidates]
+        if account:
+            sql += " AND account = ?"
+            params.append(account)
+        if excluded:
+            sql += f" AND account NOT IN ({', '.join('?' for _ in excluded)})"
+            params.extend(sorted(excluded))
+        return sorted(row[0] for row in conn.execute(sql, params))
 
     @classmethod
     def get_instance(cls) -> IndexManager:
@@ -162,7 +248,10 @@ class IndexManager:
         """Get or create the database connection (thread-safe)."""
         with self._conn_lock:
             if self._conn is None:
-                self._conn = init_database(self._db_path)
+                # Opening never upgrades: the upgrade clears the
+                # index, so it belongs to the process that is about to
+                # refill it (see sync_updates and build_from_disk).
+                self._conn = init_database(self._db_path, migrate=False)
             return self._conn
 
     def close(self) -> None:
@@ -256,9 +345,14 @@ class IndexManager:
         # The table may not exist on a stale connection still on schema v4
         # — guard with try/except rather than coupling to schema version.
         failed_jobs_count = 0
+        skipped_files_count = 0
         try:
-            cursor = conn.execute("SELECT COUNT(*) FROM failed_index_jobs")
-            failed_jobs_count = cursor.fetchone()[0]
+            cursor = conn.execute(
+                "SELECT COALESCE(SUM(error_type != 'EmlxSkipped'), 0), "
+                "COALESCE(SUM(error_type = 'EmlxSkipped'), 0) "
+                "FROM failed_index_jobs"
+            )
+            failed_jobs_count, skipped_files_count = cursor.fetchone()
         except sqlite3.OperationalError:
             pass
 
@@ -284,6 +378,7 @@ class IndexManager:
             attachment_count=attachment_count,
             disk_email_count=disk_email_count,
             failed_jobs_count=failed_jobs_count,
+            skipped_files_count=skipped_files_count,
             excluded_accounts=excluded_accounts,
         )
 
@@ -361,6 +456,7 @@ class IndexManager:
         exclude_account_uuids = self._resolve_exclusions()
 
         conn = self._get_conn()
+        migrate_database(conn)
         max_per_mailbox = get_index_max_emails()
 
         # Track counts per mailbox to enforce limits
@@ -368,10 +464,17 @@ class IndexManager:
         capped_mailboxes: set[tuple[str, str]] = set()
         total_indexed = 0
 
+        conn.executescript(DISK_DIRS_SQL)
+
         # Clear existing data for rebuild
         conn.execute("DELETE FROM attachments")
         conn.execute("DELETE FROM emails")
-        conn.execute("DELETE FROM sync_state")
+        # The record of unchanged directories describes the rows just
+        # deleted; the sync after this build lists everything once.
+        conn.execute("DELETE FROM disk_dirs")
+        # sync_state stays: it names the mailboxes for the resolver
+        # while the rows are away. The loop below overwrites each
+        # entry, and the next sync drops the ones that are gone.
 
         # Disable triggers during bulk insert for performance
         conn.execute("DROP TRIGGER IF EXISTS emails_ai")
@@ -544,6 +647,7 @@ class IndexManager:
     def sync_updates(
         self,
         progress_callback: Callable[[int, int | None, str], None] | None = None,
+        full: bool = False,
     ) -> int:
         """
         Sync index with disk using state reconciliation.
@@ -558,6 +662,9 @@ class IndexManager:
 
         Args:
             progress_callback: Optional callback(current, total, message)
+            full: List every message directory. By default only those
+                whose modification time moved since the last sync are
+                listed (#84).
 
         Returns:
             Number of changes (added + deleted + moved)
@@ -580,12 +687,26 @@ class IndexManager:
         self.last_sync_blocked = None
         exclude_account_uuids = self._resolve_exclusions()
 
+        # The Mail store is readable, so this sync can refill what an
+        # upgrade clears. Nothing earlier, and no other process, may.
+        migrate_database(self._get_conn())
+
         result = sync_from_disk(
             self._get_conn(),
             mail_dir,
             progress_callback,
             exclude_account_uuids=exclude_account_uuids,
+            full=full,
         )
+        # Heal indexes written before REPLACE fired the delete trigger.
+        # Best-effort: the reconcile above has already committed, so a
+        # failed repair must not be reported as a failed sync.
+        try:
+            repair_fts_index(self._get_conn())
+        except sqlite3.Error as e:
+            with contextlib.suppress(sqlite3.Error):
+                self._get_conn().rollback()
+            logger.warning("Search index repair skipped: %s", e)
         # Disk inventory just changed (or was just verified) — drop
         # the get_stats cache so the next status call reflects truth.
         self.invalidate_disk_count_cache()
@@ -665,9 +786,14 @@ class IndexManager:
 
         # Delete existing entries for rebuild scope
         if account and mailbox:
+            # Full path only: on this DELETE a leaf fallback could pick
+            # some other folder than the one the user named.
+            paths = resolve_exact(conn, mailbox, account=account)
+            placeholders = ", ".join("?" for _ in paths)
             conn.execute(
-                "DELETE FROM emails WHERE account = ? AND mailbox = ?",
-                (account, mailbox),
+                "DELETE FROM emails WHERE account = ? "
+                f"AND mailbox IN ({placeholders})",
+                [account, *paths],
             )
         elif account:
             conn.execute("DELETE FROM emails WHERE account = ?", (account,))
@@ -697,9 +823,11 @@ class IndexManager:
         conn = self._get_conn()
 
         if account and mailbox:
-            sql = """SELECT message_id FROM emails
-                     WHERE account = ? AND mailbox = ?"""
-            cursor = conn.execute(sql, (account, mailbox))
+            clause, paths = self._mailbox_clause(conn, mailbox, account)
+            sql = (
+                f"SELECT message_id FROM emails WHERE account = ? AND {clause}"
+            )
+            cursor = conn.execute(sql, [account, *paths])
         elif account:
             cursor = conn.execute(
                 "SELECT message_id FROM emails WHERE account = ?", (account,)
@@ -718,6 +846,8 @@ class IndexManager:
         message_id: int,
         account: str | None = None,
         mailbox: str | None = None,
+        *,
+        exclude_accounts: Iterable[str] | None = None,
     ) -> tuple[str, str] | None:
         """Look up an email's (account, mailbox) from the index.
 
@@ -728,6 +858,8 @@ class IndexManager:
             message_id: Mail.app message ID
             account: Optional account filter (UUID)
             mailbox: Optional mailbox filter
+            exclude_accounts: Account UUIDs never considered when
+                resolving ``mailbox`` (keeps them out of error messages)
 
         Returns:
             (account, mailbox) tuple or None if not found
@@ -739,8 +871,15 @@ class IndexManager:
             where.append("account = ?")
             params.append(account)
         if mailbox:
-            where.append("mailbox = ?")
-            params.append(mailbox)
+            clause, paths = self._mailbox_clause(
+                conn,
+                mailbox,
+                account,
+                exclude_accounts=exclude_accounts,
+                message_id=message_id,
+            )
+            where.append(clause)
+            params.extend(paths)
 
         sql = (
             "SELECT account, mailbox FROM emails WHERE "
@@ -757,6 +896,8 @@ class IndexManager:
         message_id: int,
         account: str | None = None,
         mailbox: str | None = None,
+        *,
+        exclude_accounts: Iterable[str] | None = None,
     ) -> Path | None:
         """Look up an email's .emlx file path from the index.
 
@@ -766,6 +907,8 @@ class IndexManager:
             message_id: Mail.app message ID
             account: Optional account filter (UUID)
             mailbox: Optional mailbox filter
+            exclude_accounts: Account UUIDs never considered when
+                resolving ``mailbox`` (keeps them out of error messages)
 
         Returns:
             Path to the .emlx file, or None if not found / path is NULL
@@ -777,8 +920,15 @@ class IndexManager:
             where.append("account = ?")
             params.append(account)
         if mailbox:
-            where.append("mailbox = ?")
-            params.append(mailbox)
+            clause, paths = self._mailbox_clause(
+                conn,
+                mailbox,
+                account,
+                exclude_accounts=exclude_accounts,
+                message_id=message_id,
+            )
+            where.append(clause)
+            params.extend(paths)
 
         sql = (
             "SELECT emlx_path FROM emails WHERE "
@@ -795,6 +945,8 @@ class IndexManager:
         message_id: int,
         account: str | None = None,
         mailbox: str | None = None,
+        *,
+        exclude_accounts: Iterable[str] | None = None,
     ) -> int:
         """Delete a single email entry from the index.
 
@@ -809,7 +961,10 @@ class IndexManager:
             account: Optional account filter (UUID) — narrows the
                 delete when the same message_id appears in multiple
                 accounts (rare).
-            mailbox: Optional mailbox filter
+            mailbox: Optional mailbox filter — full path or a leaf
+                only one mailbox has; never widens to a subtree.
+            exclude_accounts: Account UUIDs never considered when
+                resolving ``mailbox`` (keeps them out of error messages)
 
         Returns:
             Number of rows deleted (typically 0 or 1).
@@ -827,8 +982,15 @@ class IndexManager:
             where.append("account = ?")
             params.append(account)
         if mailbox:
-            where.append("mailbox = ?")
-            params.append(mailbox)
+            clause, paths = self._mailbox_clause(
+                conn,
+                mailbox,
+                account,
+                exclude_accounts=exclude_accounts,
+                message_id=message_id,
+            )
+            where.append(clause)
+            params.extend(paths)
 
         sql = "DELETE FROM emails WHERE " + " AND ".join(where)
         cursor = conn.execute(sql, params)
@@ -930,6 +1092,8 @@ class IndexManager:
         message_id: int,
         account: str | None = None,
         mailbox: str | None = None,
+        *,
+        exclude_accounts: Iterable[str] | None = None,
     ) -> list[dict] | None:
         """Get attachment metadata for an email from the index.
 
@@ -940,6 +1104,8 @@ class IndexManager:
             message_id: Mail.app message ID
             account: Optional account filter (UUID)
             mailbox: Optional mailbox filter
+            exclude_accounts: Account UUIDs never considered when
+                resolving ``mailbox`` (keeps them out of error messages)
 
         Returns:
             List of attachment dicts, or None if email not found
@@ -951,8 +1117,16 @@ class IndexManager:
             where.append("e.account = ?")
             params.append(account)
         if mailbox:
-            where.append("e.mailbox = ?")
-            params.append(mailbox)
+            clause, paths = self._mailbox_clause(
+                conn,
+                mailbox,
+                account,
+                column="e.mailbox",
+                exclude_accounts=exclude_accounts,
+                message_id=message_id,
+            )
+            where.append(clause)
+            params.extend(paths)
 
         sql = (
             "SELECT a.filename, a.mime_type, a.file_size, a.content_id "

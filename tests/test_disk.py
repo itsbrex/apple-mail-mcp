@@ -334,6 +334,43 @@ class TestStripHtml:
         assert "Para 1" in result
         assert "Para 2" in result
 
+    def test_blocks_are_lines_and_inline_text_runs_on(self):
+        html = "<p>First <b>bold</b> word</p><p>un<i>believ</i>able</p>"
+        assert _strip_html(html) == "First bold word\nunbelievable"
+
+    def test_br_list_items_and_table_cells_break_lines(self):
+        html = (
+            "one<br>two<ul><li>a</li><li>b</li></ul>"
+            "<table><tr><td>x</td><td>y</td></tr></table>"
+        )
+        assert _strip_html(html) == "one\ntwo\na\nb\nx\ny"
+
+    def test_source_whitespace_becomes_one_space(self):
+        html = "<p>  spaced \n\n  out\ttext </p>\n\n<p>next</p>"
+        assert _strip_html(html) == "spaced out text\nnext"
+
+    def test_pre_keeps_its_line_breaks(self):
+        html = "<pre>line one\n  line two\n\nline three</pre>"
+        assert _strip_html(html) == "line one\nline two\nline three"
+
+    def test_fallback_parser_gives_the_same_text(self, monkeypatch):
+        import builtins
+
+        html = (
+            "<div>First <b>bold</b></div>one<br>two"
+            "<pre>a\nb</pre><script>x()</script><p>end</p>"
+        )
+        fast = _strip_html(html)
+        real_import = builtins.__import__
+
+        def no_selectolax(name, *args, **kwargs):
+            if name.startswith("selectolax"):
+                raise ImportError(name)
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", no_selectolax)
+        assert _strip_html(html) == fast == "First bold\none\ntwo\na\nb\nend"
+
     def test_decodes_html_entities(self):
         html = "&lt;tag&gt; &amp; &quot;quotes&quot;"
         result = _strip_html(html)
@@ -434,6 +471,26 @@ class TestScanExcludesDrafts:
         files = list(scan_emlx_files(mail_dir, exclude_mailboxes={"Drafts"}))
         assert len(files) == 1
         assert "INBOX" in str(files[0])
+
+    def test_scan_excludes_nested_mailbox_by_name(self, tmp_path: Path):
+        """An excluded name covers that mailbox at any depth and what
+        lies below it, in any case, like the query-time exclusion."""
+        from apple_mail_mcp.index.disk import scan_emlx_files
+
+        mail_dir = tmp_path / "V10"
+        kept = ["INBOX.mbox", "Archive.mbox/Drafts 2024.mbox"]
+        dropped = [
+            "[Gmail].mbox/Drafts.mbox",
+            "drafts.mbox/Old.mbox",
+            "INBOX.mbox/Drafts.mbox",
+        ]
+        for i, mbox in enumerate(kept + dropped):
+            messages = mail_dir / "acc" / mbox / "Data" / "Messages"
+            messages.mkdir(parents=True)
+            (messages / f"{i}.emlx").write_bytes(b"test")
+
+        files = scan_emlx_files(mail_dir, exclude_mailboxes={"Drafts"})
+        assert sorted(f.name for f in files) == ["0.emlx", "1.emlx"]
 
     def test_scan_no_exclusion(self, tmp_path: Path):
         from apple_mail_mcp.index.disk import scan_emlx_files
@@ -1668,6 +1725,66 @@ class TestInferNestedMailbox:
         assert account == "acc"
         assert mailbox == "Unknown"
 
+    def test_infer_mbox_per_level(self, tmp_path: Path):
+        """Each hierarchy level is its own .mbox on disk (#105)."""
+        mail_dir = tmp_path / "V10"
+        emlx = (
+            mail_dir
+            / "acc"
+            / "Ablage.mbox"
+            / "Nebenkosten.mbox"
+            / "E93C0B8E-7306-46F1-9BF5-ADD723DD3190"
+            / "Data"
+            / "2"
+            / "Messages"
+            / "262370.emlx"
+        )
+        emlx.parent.mkdir(parents=True)
+        emlx.touch()
+
+        account, mailbox = _infer_account_mailbox(emlx, mail_dir)
+        assert account == "acc"
+        assert mailbox == "Ablage/Nebenkosten"
+
+    def test_infer_mbox_per_level_several(self, tmp_path: Path):
+        mail_dir = tmp_path / "V10"
+        emlx = (
+            mail_dir
+            / "acc"
+            / "Ablage.mbox"
+            / "IHK.mbox"
+            / "IHK Stuttgart.mbox"
+            / "Data"
+            / "1"
+            / "Messages"
+            / "5.emlx"
+        )
+        emlx.parent.mkdir(parents=True)
+        emlx.touch()
+
+        _account, mailbox = _infer_account_mailbox(emlx, mail_dir)
+        assert mailbox == "Ablage/IHK/IHK Stuttgart"
+
+    def test_infer_imap_inbox_prefix(self, tmp_path: Path):
+        """IMAP INBOX. prefix nests siblings below INBOX.mbox."""
+        mail_dir = tmp_path / "V10"
+        emlx = (
+            mail_dir
+            / "acc"
+            / "INBOX.mbox"
+            / "Junk.mbox"
+            / "store-uuid"
+            / "Data"
+            / "9"
+            / "Messages"
+            / "239389.emlx"
+        )
+        emlx.parent.mkdir(parents=True)
+        emlx.touch()
+
+        _account, mailbox = _infer_account_mailbox(emlx, mail_dir)
+        assert mailbox == "INBOX/Junk"
+
 
 class TestExtractLinksFromMessage:
     """_extract_links_from_message parses HTML <a> tags."""
@@ -2170,3 +2287,26 @@ class TestHeaderDecodingFoldedWords:
             {"name": "Müller, J", "address": "jm@example.de"},
         ]
         assert result.cc == [{"name": "Café", "address": "cafe@example.fr"}]
+
+
+def test_inline_part_named_like_an_attachment_stays_in_the_body():
+    """Only the disposition marks an attachment; a filename that
+    contains the word does not."""
+    import email
+
+    from apple_mail_mcp.index.disk import _extract_body_text
+
+    msg = email.message_from_bytes(
+        b"MIME-Version: 1.0\r\n"
+        b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+        b"--b\r\n"
+        b"Content-Type: text/plain\r\n"
+        b'Content-Disposition: inline; filename="attachment-notes.txt"\r\n'
+        b"\r\nThe body.\r\n"
+        b"--b\r\n"
+        b"Content-Type: text/plain\r\n"
+        b'Content-Disposition: attachment; filename="log.txt"\r\n'
+        b"\r\nNot the body.\r\n"
+        b"--b--\r\n"
+    )
+    assert _extract_body_text(msg) == "The body."

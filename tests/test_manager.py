@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from apple_mail_mcp.index.manager import IndexManager, IndexStats
+from apple_mail_mcp.index.schema import INSERT_EMAIL_SQL, email_to_row
 
 
 class TestIndexManagerSingleton:
@@ -191,6 +192,48 @@ class TestSyncUpdates:
 
         assert result == 5
         mock_sync.assert_called_once()
+
+    @patch("apple_mail_mcp.index.sync.sync_from_disk")
+    @patch("apple_mail_mcp.index.disk.find_mail_directory")
+    def test_sync_updates_repairs_fts_left_by_replace(
+        self, mock_find, mock_sync, temp_db_path
+    ):
+        """An index written before recursive_triggers heals on sync."""
+        mock_find.return_value = Path("/fake/mail")
+        mock_sync.return_value = MagicMock(total_changes=0)
+        manager = IndexManager(db_path=temp_db_path)
+        conn = manager._get_conn()
+        conn.execute("PRAGMA recursive_triggers=OFF")
+        for content in ("oldword123", "newword456"):
+            email = {"id": 1, "subject": "S", "content": content}
+            row = email_to_row(email, "acc", "INBOX")
+            conn.execute(INSERT_EMAIL_SQL, row)
+        conn.commit()
+        conn.execute("PRAGMA recursive_triggers=ON")
+        count = "SELECT COUNT(*) FROM emails_fts_docsize"
+        assert conn.execute(count).fetchone()[0] == 2
+
+        manager.sync_updates()
+
+        assert conn.execute(count).fetchone()[0] == 1
+        manager.close()
+
+    @patch("apple_mail_mcp.index.manager.repair_fts_index")
+    @patch("apple_mail_mcp.index.sync.sync_from_disk")
+    @patch("apple_mail_mcp.index.disk.find_mail_directory")
+    def test_sync_updates_survives_failed_fts_repair(
+        self, mock_find, mock_sync, mock_repair, temp_db_path
+    ):
+        """The reconcile already committed; a failed repair is not fatal."""
+        import sqlite3
+
+        mock_find.return_value = Path("/fake/mail")
+        mock_sync.return_value = MagicMock(total_changes=4)
+        mock_repair.side_effect = sqlite3.OperationalError("database is locked")
+
+        manager = IndexManager(db_path=temp_db_path)
+        assert manager.sync_updates() == 4
+        manager.close()
 
     @pytest.mark.parametrize("error_cls", [FileNotFoundError, PermissionError])
     @patch("apple_mail_mcp.index.disk.find_mail_directory")
@@ -1040,3 +1083,289 @@ class TestSyncBlockedReason:
 
         assert manager.sync_updates() == 3
         assert manager.last_sync_blocked is None
+
+
+class TestUpgradeBelongsToTheSync:
+    """The schema upgrade clears the index. Only a sync that can read
+    the Mail store fills it again, so only that sync may run it."""
+
+    def teardown_method(self):
+        IndexManager._instance = None
+
+    @pytest.fixture(autouse=True)
+    def _no_configured_exclusions(self):
+        with patch(
+            "apple_mail_mcp.index.accounts.resolve_excluded_account_uuids",
+            return_value=set(),
+        ):
+            yield
+
+    @pytest.fixture
+    def v5_index(self, temp_db_path) -> Path:
+        from apple_mail_mcp.index.schema import init_database
+
+        conn = init_database(temp_db_path)
+        conn.execute("UPDATE schema_version SET version = 5")
+        conn.execute(
+            "INSERT INTO emails (message_id, account, mailbox, subject) "
+            "VALUES (1, 'acc', 'INBOX', 'Indexed before the upgrade')"
+        )
+        conn.commit()
+        conn.close()
+        return temp_db_path
+
+    def _state(self, manager) -> tuple[int, int]:
+        conn = manager._get_conn()
+        rows = conn.execute("SELECT COUNT(*) FROM emails").fetchone()[0]
+        version = conn.execute("SELECT version FROM schema_version").fetchone()
+        return rows, version[0]
+
+    def test_reading_leaves_an_older_index_as_it_is(self, v5_index):
+        manager = IndexManager(db_path=v5_index)
+        manager.index_writer = False
+
+        assert manager.find_email_location(1) == ("acc", "INBOX")
+        assert manager.is_empty() is False
+        assert self._state(manager) == (1, 5)
+
+    @patch("apple_mail_mcp.index.disk.find_mail_directory")
+    def test_sync_without_access_leaves_the_index_as_it_is(
+        self, mock_find, v5_index
+    ):
+        mock_find.side_effect = PermissionError("Cannot access")
+        manager = IndexManager(db_path=v5_index)
+
+        assert manager.sync_updates() == 0
+        assert manager.last_sync_blocked == "permission"
+        assert self._state(manager) == (1, 5)
+
+    @patch("apple_mail_mcp.index.disk.find_mail_directory")
+    def test_sync_with_access_upgrades_and_refills(
+        self, mock_find, v5_index, tmp_path
+    ):
+        from apple_mail_mcp.index.schema import SCHEMA_VERSION
+
+        mail_dir = tmp_path / "Mail" / "V10"
+        messages = mail_dir / "acc" / "INBOX.mbox" / "Sub.mbox" / "Data"
+        messages.mkdir(parents=True)
+        (messages / "7.emlx").write_bytes(
+            b"100\nFrom: a@b.c\nSubject: Nested\n\nBody text"
+        )
+        mock_find.return_value = mail_dir
+        manager = IndexManager(db_path=v5_index)
+
+        assert manager.sync_updates() == 1
+        assert self._state(manager) == (1, SCHEMA_VERSION)
+        assert manager.find_email_location(7) == ("acc", "INBOX/Sub")
+        assert manager.find_email_location(1) is None
+
+    @patch("apple_mail_mcp.index.disk.find_mail_directory")
+    def test_build_upgrades(self, mock_find, v5_index, tmp_path):
+        from apple_mail_mcp.index.schema import SCHEMA_VERSION
+
+        mail_dir = tmp_path / "Mail" / "V10"
+        mail_dir.mkdir(parents=True)
+        mock_find.return_value = mail_dir
+        manager = IndexManager(db_path=v5_index)
+
+        manager.build_from_disk()
+        assert self._state(manager) == (0, SCHEMA_VERSION)
+
+
+class TestIdentityMailboxResolution:
+    """manager.py lookups resolve the mailbox hint with identity
+    semantics: exact → unambiguous leaf, never a subtree (#107)."""
+
+    @pytest.fixture(autouse=True)
+    def _no_configured_exclusions(self):
+        # Lookups resolve account exclusions lazily; keep the user's
+        # config (and JXA) out of these tests.
+        with patch(
+            "apple_mail_mcp.index.accounts.resolve_excluded_account_uuids",
+            return_value=set(),
+        ):
+            yield
+
+    def teardown_method(self):
+        IndexManager._instance = None
+
+    def _manager(self, temp_db_path, rows):
+        manager = IndexManager(db_path=temp_db_path)
+        conn = manager._get_conn()
+        for msg_id, mbox in rows:
+            conn.execute(
+                "INSERT INTO emails (message_id, account, mailbox, emlx_path) "
+                "VALUES (?, 'uuid-1', ?, ?)",
+                (msg_id, mbox, f"/{mbox}/{msg_id}.emlx"),
+            )
+        conn.commit()
+        return manager, conn
+
+    def test_delete_parent_name_never_deletes_subtree(self, temp_db_path):
+        manager, conn = self._manager(
+            temp_db_path,
+            [(42, "Ablage"), (42, "Ablage/Nebenkosten"), (42, "Ablage/X")],
+        )
+
+        assert manager.delete_email(42, mailbox="Ablage") == 1
+
+        left = sorted(
+            r["mailbox"]
+            for r in conn.execute("SELECT mailbox FROM emails").fetchall()
+        )
+        assert left == ["Ablage/Nebenkosten", "Ablage/X"]
+
+    def test_delete_container_name_deletes_nothing(self, temp_db_path):
+        manager, conn = self._manager(
+            temp_db_path, [(42, "[Gmail]/Spam"), (42, "[Gmail]/All Mail")]
+        )
+        assert manager.delete_email(42, mailbox="[Gmail]") == 0
+        count = conn.execute("SELECT COUNT(*) FROM emails").fetchone()[0]
+        assert count == 2
+
+    def test_leaf_and_case_insensitive(self, temp_db_path):
+        manager, _ = self._manager(temp_db_path, [(42, "Ablage/Nebenkosten")])
+        assert manager.find_email_location(42, mailbox="nebenkosten") == (
+            "uuid-1",
+            "Ablage/Nebenkosten",
+        )
+        assert str(manager.find_email_path(42, mailbox="NEBENKOSTEN")) == (
+            "/Ablage/Nebenkosten/42.emlx"
+        )
+
+    def test_case_insensitive_exact(self, temp_db_path):
+        """Identity lookups ignore case, as search does."""
+        manager, _ = self._manager(temp_db_path, [(42, "INBOX")])
+        assert manager.find_email_location(42, mailbox="Inbox") == (
+            "uuid-1",
+            "INBOX",
+        )
+
+    def test_nfc_hint_matches_nfd_storage(self, temp_db_path):
+        import unicodedata
+
+        nfd = unicodedata.normalize("NFD", "Gelöscht")
+        manager, _ = self._manager(temp_db_path, [(42, nfd)])
+        nfc = unicodedata.normalize("NFC", "Gelöscht")
+        assert manager.find_email_location(42, mailbox=nfc) == ("uuid-1", nfd)
+
+    def test_ambiguous_leaf_raises(self, temp_db_path):
+        from apple_mail_mcp.index.mailbox_resolver import (
+            AmbiguousMailboxError,
+        )
+
+        manager, conn = self._manager(
+            temp_db_path, [(42, "Archive/Ablage"), (42, "Projekte/Ablage")]
+        )
+        with pytest.raises(AmbiguousMailboxError):
+            manager.delete_email(42, mailbox="Ablage")
+        with pytest.raises(AmbiguousMailboxError):
+            manager.find_email_path(42, mailbox="Ablage")
+        assert conn.execute("SELECT COUNT(*) FROM emails").fetchone()[0] == 2
+
+    def test_message_id_settles_a_shared_leaf(self, temp_db_path):
+        """Two mailboxes share the leaf, one holds the message: the
+        ID picks it, and a delete removes that row alone."""
+        manager, conn = self._manager(
+            temp_db_path, [(42, "Old/Archive"), (7, "Clients/Archive")]
+        )
+        assert manager.find_email_location(42, mailbox="Archive") == (
+            "uuid-1",
+            "Old/Archive",
+        )
+        assert str(manager.find_email_path(7, mailbox="archive")) == (
+            "/Clients/Archive/7.emlx"
+        )
+        assert manager.get_email_attachments(42, mailbox="Archive") is None
+        assert manager.delete_email(42, mailbox="Archive") == 1
+        left = [r[0] for r in conn.execute("SELECT mailbox FROM emails")]
+        assert left == ["Clients/Archive"]
+
+    def test_shared_leaf_error_names_only_the_holders(self, temp_db_path):
+        from apple_mail_mcp.index.mailbox_resolver import (
+            AmbiguousMailboxError,
+        )
+
+        manager, _ = self._manager(
+            temp_db_path,
+            [(42, "Old/Archive"), (42, "Clients/Archive"), (7, "New/Archive")],
+        )
+        with pytest.raises(AmbiguousMailboxError) as exc:
+            manager.find_email_location(42, mailbox="Archive")
+        assert exc.value.candidates == ["Clients/Archive", "Old/Archive"]
+
+    def test_attachments_by_leaf(self, temp_db_path):
+        manager, conn = self._manager(
+            temp_db_path, [(42, "Ablage/Nebenkosten")]
+        )
+        conn.execute(
+            "INSERT INTO attachments (email_rowid, filename) "
+            "SELECT rowid, 'a.pdf' FROM emails"
+        )
+        conn.commit()
+        atts = manager.get_email_attachments(42, mailbox="Nebenkosten")
+        assert [a["filename"] for a in atts] == ["a.pdf"]
+
+    def test_indexed_ids_by_leaf(self, temp_db_path):
+        manager, _ = self._manager(
+            temp_db_path, [(1, "Ablage/Nebenkosten"), (2, "Ablage/X")]
+        )
+        assert manager.get_indexed_message_ids(
+            account="uuid-1", mailbox="nebenkosten"
+        ) == {1}
+
+    def test_rebuild_mailbox_matches_full_path_only(self, temp_db_path):
+        """rebuild --mailbox DELETEs: a leaf fallback could pick some
+        other folder, so only the full path counts there."""
+        manager, conn = self._manager(
+            temp_db_path, [(1, "Ablage/Nebenkosten"), (2, "INBOX")]
+        )
+        with patch.object(manager, "build_from_disk", return_value=0):
+            manager.rebuild(account="uuid-1", mailbox="Nebenkosten")
+            assert (
+                conn.execute("SELECT COUNT(*) FROM emails").fetchone()[0] == 2
+            )
+            manager.rebuild(account="uuid-1", mailbox="ablage/nebenkosten")
+        left = [r[0] for r in conn.execute("SELECT mailbox FROM emails")]
+        assert left == ["INBOX"]
+
+    def test_hidden_account_never_named_in_ambiguity_error(self, temp_db_path):
+        """A passive server never runs build/sync/watcher, so the cached
+        exclusion set stays empty — the lookup must resolve it itself,
+        or an ambiguity error names a hidden account's folders."""
+        from apple_mail_mcp.index.mailbox_resolver import (
+            AmbiguousMailboxError,
+        )
+
+        manager = IndexManager(db_path=temp_db_path)
+        manager.index_writer = False
+        assert manager._exclude_account_uuids == set()
+        conn = manager._get_conn()
+        for acct, mbox in [
+            ("visible", "Public/Archive"),
+            ("visible", "Other/Archive"),
+            ("hidden", "Secret Acquisition/Archive"),
+        ]:
+            conn.execute(
+                "INSERT INTO emails (message_id, account, mailbox) "
+                "VALUES (1, ?, ?)",
+                (acct, mbox),
+            )
+        conn.commit()
+
+        with patch(
+            "apple_mail_mcp.index.accounts.resolve_excluded_account_uuids",
+            return_value={"hidden"},
+        ):
+            with pytest.raises(AmbiguousMailboxError) as exc:
+                manager.find_email_path(1, mailbox="Archive")
+            assert "Secret" not in str(exc.value)
+            # A message none of them hold is simply not found.
+            assert manager.find_email_path(999, mailbox="Archive") is None
+            # With one visible candidate left, the leaf is unambiguous.
+            conn.execute("DELETE FROM emails WHERE mailbox = 'Other/Archive'")
+            conn.commit()
+            assert manager.find_email_location(1, mailbox="Archive") == (
+                "visible",
+                "Public/Archive",
+            )

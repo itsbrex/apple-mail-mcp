@@ -29,6 +29,7 @@ import binascii
 import email
 import logging
 import mimetypes
+import os
 import plistlib
 import quopri
 import re
@@ -41,10 +42,12 @@ from email.utils import getaddresses
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .mailbox_resolver import excludes_mailbox, normalize_mailbox
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 # Mail.app version folder (V10 for macOS Catalina+)
 # Deprecated: use find_mail_directory() which auto-detects.
@@ -55,6 +58,10 @@ _cached_mail_dir: Path | None = None
 
 # Charsets that mean "raw bytes, no declared encoding".
 _UNKNOWN_CHARSETS = ("unknown-8bit", "unknown", "")
+
+# A header folded over several lines: a line break followed by the
+# whitespace that marks the continuation. It reads as one space.
+_FOLD = re.compile(r"\r?\n[ \t]+")
 
 # RFC 2047 encoded word: =?charset?encoding?text?=
 _ENCODED_WORD = re.compile(r"=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?=")
@@ -171,7 +178,8 @@ def _header_text(value: object) -> str:
 def _decode_header_text(raw: object) -> str:
     """Decode a mail header into display text.
 
-    Pure-ASCII text goes through the stdlib RFC 2047 decoder. Text that
+    A header folded over several lines is joined into one. Pure-ASCII
+    text goes through the stdlib RFC 2047 decoder. Text that
     carries non-ASCII characters outside an encoded word (raw 8-bit
     bytes in the header) is decoded as UTF-8 and scanned for encoded
     words afterwards, because the stdlib decoder escapes that text.
@@ -180,6 +188,7 @@ def _decode_header_text(raw: object) -> str:
         text = raw.decode("utf-8", errors="replace")
     else:
         text = _header_text(raw)
+    text = _FOLD.sub(" ", text)
     if text.isascii():
         return str(make_header(decode_header(text)))
     return _decode_encoded_words(text)
@@ -351,13 +360,48 @@ def find_mail_directory() -> Path:
     except PermissionError as e:
         raise PermissionError(
             f"Cannot access {mail_dir}\n"
-            "Grant Full Disk Access to Terminal:\n"
+            "Grant Full Disk Access to the app that runs this "
+            "process — the terminal for a command you typed, the MCP "
+            "client for a server it started:\n"
             "  System Settings → Privacy & Security → "
             "Full Disk Access"
         ) from e
 
     _cached_mail_dir = mail_dir
     return mail_dir
+
+
+class EmlxSkipped(Exception):
+    """Why :func:`parse_emlx` passed over a file. Never raised: it
+    carries the reason into the record of files that are not indexed.
+    """
+
+
+def skip_reason(path: Path) -> str | None:
+    """Why :func:`parse_emlx` returns None for ``path``, in words a
+    user can act on; None if the file gives no such reason (or cannot
+    be read to find out).
+    """
+    megabyte = 1024 * 1024
+    try:
+        size = path.stat().st_size
+        if size > MAX_EMLX_SIZE:
+            return (
+                f"larger than {MAX_EMLX_SIZE // megabyte} MB "
+                f"({size / megabyte:.0f} MB)"
+            )
+        with path.open("rb") as f:
+            head = f.read(64)
+    except OSError:
+        return None
+    first_line, newline, _ = head.partition(b"\n")
+    try:
+        if not newline:
+            raise ValueError
+        int(first_line.strip())
+    except ValueError:
+        return "not a message file: no byte count on the first line"
+    return None
 
 
 def parse_emlx(path: Path) -> EmlxEmail | None:
@@ -554,12 +598,13 @@ def _extract_body_text(msg: email.message.Message) -> str:
     Extract plain text body from email message.
 
     Handles multipart messages, preferring text/plain over text/html.
+    A text part sent as an attachment is a file, not part of the body.
     """
     if msg.is_multipart():
         text_parts = []
         for part in msg.walk():
             content_type = part.get_content_type()
-            if content_type == "text/plain":
+            if content_type == "text/plain" and not _is_attachment(part):
                 payload = _decoded_payload(part)
                 if payload:
                     charset = part.get_content_charset() or "utf-8"
@@ -575,7 +620,7 @@ def _extract_body_text(msg: email.message.Message) -> str:
         # Fallback to HTML if no plain text
         for part in msg.walk():
             content_type = part.get_content_type()
-            if content_type == "text/html":
+            if content_type == "text/html" and not _is_attachment(part):
                 payload = _decoded_payload(part)
                 if payload:
                     charset = part.get_content_charset() or "utf-8"
@@ -599,12 +644,38 @@ def _extract_body_text(msg: email.message.Message) -> str:
         return ""
 
 
+# Elements that start and end on their own line. Text inside any
+# other element runs on with the text around it.
+_BLOCK_TAGS = (
+    "address", "article", "aside", "blockquote", "br", "caption", "dd",
+    "details", "div", "dl", "dt", "fieldset", "figcaption", "figure",
+    "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr",
+    "li", "main", "nav", "noscript", "ol", "option", "p", "pre", "section",
+    "summary", "table", "tbody", "td", "textarea", "tfoot", "th", "thead",
+    "tr", "ul",
+)  # fmt: skip
+
+# Stands for a line break while the text is being assembled, so that
+# breaks between blocks can be told apart from the line breaks in the
+# HTML source, which are ordinary whitespace.
+_BREAK = "\ue000"
+
+_HTML_SPACE = re.compile(r"[ \t\n\r\f\v]+")
+_HTML_BREAKS = re.compile(rf" ?{_BREAK}[ {_BREAK}]*")
+
+
 def _strip_html(html: str) -> str:
     """
-    Robust HTML to text conversion.
+    HTML to text conversion.
 
-    Uses selectolax (lexbor C parser) for ~5x faster stripping than
-    BeautifulSoup on realistic email HTML. Falls back to BeautifulSoup
+    The text of the document body, without ``script`` and ``style``.
+    Each block element (paragraph, list item, table cell, ``br`` and
+    the like) is a line of its own; inline elements such as ``b`` or
+    ``a`` run on with the text around them. Runs of whitespace become
+    one space, as a browser shows them, except that line breaks inside
+    ``pre`` are kept.
+
+    Uses selectolax (lexbor C parser), falling back to BeautifulSoup
     if selectolax raises — this path also covers environments where the
     selectolax C extension didn't install. A real HTML parser (vs.
     regex) is required to prevent XSS-style bypass via malformed HTML
@@ -620,7 +691,21 @@ def _strip_html(html: str) -> str:
         for tag in tree.css("script, style"):
             tag.decompose()
         body = tree.body
-        text = body.text(separator="\n", strip=True) if body else ""
+        if body is None:
+            text = ""
+        else:
+            for pre in body.css("pre"):
+                for node in list(pre.traverse(include_text=True)):
+                    inner = node.text_content or ""
+                    if node.tag == "-text" and "\n" in inner:
+                        node.replace_with(inner.replace("\n", _BREAK))
+            for node in body.css(", ".join(_BLOCK_TAGS)):
+                if node.tag == "br":
+                    node.replace_with(_BREAK)
+                else:
+                    node.insert_before(_BREAK)
+                    node.insert_after(_BREAK)
+            text = body.text(separator="", strip=False)
     except Exception:
         text = None
 
@@ -636,16 +721,50 @@ def _strip_html(html: str) -> str:
                 soup = BeautifulSoup(html, "html.parser")
             for element in soup(["script", "style"]):
                 element.decompose()
-            text = soup.get_text(separator="\n", strip=True)
+            for pre in soup("pre"):
+                for string in pre.find_all(string=True):
+                    if "\n" in string:
+                        string.replace_with(string.replace("\n", _BREAK))
+            for element in soup(list(_BLOCK_TAGS)):
+                if element.name == "br":
+                    element.replace_with(_BREAK)
+                else:
+                    element.insert_before(_BREAK)
+                    element.insert_after(_BREAK)
+            text = soup.get_text()
         except Exception:
             # Both parsers failed — return empty string so a single bad
             # email doesn't crash the scan.
             return ""
 
-    # Common post-processing: collapse runs of whitespace.
-    text = re.sub(r"\n\s*\n", "\n\n", text)
-    text = re.sub(r" +", " ", text)
+    text = _HTML_SPACE.sub(" ", text)
+    text = _HTML_BREAKS.sub("\n", text)
     return text.strip()
+
+
+def _part_filename(part: email.message.Message) -> str:
+    """The file name a MIME part declares, or "" when it has none.
+
+    A name written as an RFC 2047 encoded word
+    (``filename="=?UTF-8?B?...?="``) is decoded. That form is not
+    standard for a parameter, but mail clients send it.
+    """
+    name = part.get_filename() or ""
+    if "=?" in name:
+        try:
+            return _decode_header_text(name)
+        except (UnicodeDecodeError, LookupError, HeaderParseError):
+            pass
+    return name
+
+
+def _is_attachment(part: email.message.Message) -> bool:
+    """Whether a part is marked as an attachment by its sender.
+
+    The disposition itself decides, not the header text: an inline
+    part named "attachment-notes.txt" is still the body.
+    """
+    return part.get_content_disposition() == "attachment"
 
 
 def _estimate_attachment_size(part: email.message.Message) -> int:
@@ -876,7 +995,7 @@ def _extract_attachments(
             # Strip angle brackets: <cid123> → cid123
             content_id = content_id.strip("<>")
 
-        filename = part.get_filename() or ""
+        filename = _part_filename(part)
         if not filename:
             if "attachment" not in disposition.lower() and not content_id:
                 continue
@@ -982,7 +1101,7 @@ def get_attachment_content(
             if cid:
                 cid = cid.strip("<>")
 
-            fname = part.get_filename() or ""
+            fname = _part_filename(part)
             if not fname:
                 if "attachment" not in disp.lower() and not cid:
                     continue
@@ -1211,25 +1330,29 @@ def scan_emlx_files(
 
         exclude_mailboxes = get_index_exclude_mailboxes()
 
+    # Excluded names follow the resolver's rule (a name, or anything
+    # below it, at any depth), so "Drafts" also leaves out
+    # "[Gmail]/Drafts" — the same mailboxes a search would hide.
+    wants = [normalize_mailbox(name) for name in exclude_mailboxes]
+    # One answer per mailbox directory, not per file.
+    excluded_dirs: dict[Path, bool] = {}
+
     # .emlx files are in: account-uuid/mailbox.mbox/Data/x/y/Messages/
     for emlx_path in mail_dir.rglob("*.emlx"):
-        if exclude_mailboxes or exclude_account_uuids:
+        if exclude_account_uuids:
             parts = emlx_path.relative_to(mail_dir).parts
             # parts[0] is the account UUID directory.
-            if (
-                exclude_account_uuids
-                and parts
-                and parts[0] in exclude_account_uuids
-            ):
+            if parts and parts[0] in exclude_account_uuids:
                 continue
-            # parts[1] is the "<mailbox>.mbox" directory.
-            if exclude_mailboxes and len(parts) > 1:
-                mbox_dir = parts[1]
-                mbox_name = (
-                    mbox_dir[:-5] if mbox_dir.endswith(".mbox") else mbox_dir
-                )
-                if mbox_name in exclude_mailboxes:
-                    continue
+        if wants:
+            parent = emlx_path.parent
+            excluded = excluded_dirs.get(parent)
+            if excluded is None:
+                _, mailbox = _infer_account_mailbox(emlx_path, mail_dir)
+                excluded = excludes_mailbox(normalize_mailbox(mailbox), wants)
+                excluded_dirs[parent] = excluded
+            if excluded:
+                continue
 
         yield emlx_path
 
@@ -1296,15 +1419,125 @@ def iter_disk_inventory(
     or unparseable names are skipped silently. ``exclude_account_uuids``
     skips whole accounts (see :func:`scan_emlx_files`).
     """
-    for emlx_path in scan_emlx_files(
+    for message_dir in walk_message_dirs(
         mail_dir, exclude_account_uuids=exclude_account_uuids
     ):
-        try:
-            msg_id = extract_message_id(emlx_path)
-            account, mailbox = _infer_account_mailbox(emlx_path, mail_dir)
-        except (ValueError, AttributeError):
+        yield from message_dir.entries or ()
+
+
+@dataclass(frozen=True)
+class MessageDir:
+    """One directory of the Mail store that holds message files.
+
+    Attributes:
+        path: The directory, as a string below the walked root
+        mtime_ns: Its modification time when the walk reached it
+        leaf: It holds no subdirectories, so its own modification time
+            covers everything below it
+        entries: ``(account, mailbox, message_id, path)`` per message
+            file, or None when the caller's ``unchanged`` test passed
+            and the directory was not listed
+    """
+
+    path: str
+    mtime_ns: int
+    leaf: bool
+    entries: list[tuple[str, str, int, str]] | None
+
+
+def walk_message_dirs(
+    mail_dir: Path,
+    exclude_account_uuids: set[str] | None = None,
+    exclude_mailboxes: set[str] | None = None,
+    unchanged: Callable[[str, int], bool] | None = None,
+) -> Iterator[MessageDir]:
+    """Walk the Mail store one directory at a time (#84).
+
+    Yields the same files as :func:`iter_disk_inventory`, grouped by
+    directory, with the same exclusions. Before a directory is listed,
+    ``unchanged(path, mtime_ns)`` may claim it: it is then yielded with
+    ``entries=None`` and not opened. Most of a store's files sit in
+    directories that have not changed since the last sync, so a caller
+    that remembers modification times avoids listing them.
+
+    A claimed directory is not descended into; claim only directories
+    recorded as leaves.
+
+    Args:
+        mail_dir: Path to ~/Library/Mail/V10/
+        exclude_account_uuids: Account directories to skip entirely
+        exclude_mailboxes: Mailbox names to skip (see
+            :func:`scan_emlx_files`). Uses the configured value if None.
+        unchanged: Test deciding whether a directory can be skipped
+    """
+    if exclude_mailboxes is None:
+        from ..config import get_index_exclude_mailboxes
+
+        exclude_mailboxes = get_index_exclude_mailboxes()
+    wants = [normalize_mailbox(name) for name in exclude_mailboxes]
+    root = str(mail_dir)
+
+    try:
+        top = list(os.scandir(root))
+    except FileNotFoundError:
+        return
+    stack: list[tuple[str, int]] = []
+    files_at_root = False
+    for entry in top:
+        if entry.is_dir(follow_symlinks=False):
+            if exclude_account_uuids and entry.name in exclude_account_uuids:
+                continue
+            stack.append((entry.path, _mtime_ns(entry)))
+        elif entry.name.endswith(".emlx"):
+            files_at_root = True
+    if files_at_root:
+        stack.append((root, 0))
+
+    while stack:
+        path, mtime_ns = stack.pop()
+        if unchanged is not None and path != root and unchanged(path, mtime_ns):
+            yield MessageDir(path, mtime_ns, leaf=True, entries=None)
             continue
-        yield (account, mailbox, msg_id, str(emlx_path))
+
+        names: list[str] = []
+        leaf = True
+        try:
+            with os.scandir(path) as listing:
+                for entry in listing:
+                    if entry.name.endswith(".emlx"):
+                        names.append(entry.name)
+                    elif entry.is_dir(follow_symlinks=False):
+                        leaf = False
+                        if path != root:
+                            stack.append((entry.path, _mtime_ns(entry)))
+        except OSError:
+            # Removed or made unreadable while walking: nothing to
+            # report, and its rows then count as deleted.
+            continue
+        if not names:
+            continue
+
+        account, mailbox = _infer_account_mailbox(
+            Path(path, names[0]), mail_dir
+        )
+        if wants and excludes_mailbox(normalize_mailbox(mailbox), wants):
+            continue
+        entries: list[tuple[str, str, int, str]] = []
+        for name in names:
+            try:
+                msg_id = int(name.split(".")[0])
+            except ValueError:
+                continue
+            entries.append((account, mailbox, msg_id, f"{path}/{name}"))
+        if entries:
+            yield MessageDir(path, mtime_ns, leaf=leaf, entries=entries)
+
+
+def _mtime_ns(entry: os.DirEntry[str]) -> int:
+    try:
+        return entry.stat(follow_symlinks=False).st_mtime_ns
+    except OSError:
+        return 0
 
 
 def get_disk_inventory(
@@ -1341,10 +1574,23 @@ def _infer_account_mailbox(emlx_path: Path, mail_dir: Path) -> tuple[str, str]:
     """
     Infer account and mailbox from .emlx file path.
 
-    Handles nested mailboxes like Work/Projects/Q1.mbox by scanning
-    forward to find the first .mbox-ending path component.
+    A mailbox hierarchy nests one .mbox per level, so the name spans every
+    component up to the Data/ payload directory:
 
-    Path structure: V10/account-uuid/[nested/]mailbox.mbox/Data/.../id.emlx
+        V10/<uuid>/Ablage.mbox/Nebenkosten.mbox/<store-uuid>/Data/.../1.emlx
+            -> ("<uuid>", "Ablage/Nebenkosten")
+
+    IMAP accounts that nest below an INBOX. prefix have the same shape
+    (INBOX.mbox/Junk.mbox/...) and yield "INBOX/Junk". Taking only the first
+    .mbox collapses every child onto its outermost parent.
+
+    Components are accumulated until Data/ so that a hierarchy expressed as
+    plain directories (Work/Projects.mbox) keeps working, while the .mbox
+    suffix is stripped per level and the per-mailbox store UUID that may sit
+    between the leaf .mbox and Data/ is left out.
+
+    Path structure:
+        V10/account-uuid/[nested/]mailbox.mbox/[store-uuid/]Data/.../id.emlx
     """
     try:
         relative = emlx_path.relative_to(mail_dir)
@@ -1353,15 +1599,23 @@ def _infer_account_mailbox(emlx_path: Path, mail_dir: Path) -> tuple[str, str]:
         # First part is account UUID
         account = parts[0] if parts else "Unknown"
 
-        # Find the part ending with .mbox — may span multiple components
-        # e.g. parts = ("UUID", "Work", "Projects", "Q1.mbox", "Data", ...)
-        mailbox = "Unknown"
-        for i, part in enumerate(parts[1:], start=1):
+        components: list[str] = []
+        saw_mbox = False
+        for part in parts[1:]:
+            # Data/ only ends the name after a .mbox: above the first one
+            # it is a plain parent directory like any other.
             if part.endswith(".mbox"):
-                # Join components from parts[1] to parts[i], strip .mbox
-                components = (*parts[1:i], part[:-5])
-                mailbox = "/".join(components)
+                components.append(part[:-5])
+                saw_mbox = True
+            elif saw_mbox:
+                # Data/ payload, or the store UUID between the leaf .mbox
+                # and Data/ — not a level.
                 break
+            else:
+                # Plain parent directory above the first .mbox.
+                components.append(part)
+
+        mailbox = "/".join(components) if saw_mbox else "Unknown"
 
         return (account, mailbox)
     except ValueError:

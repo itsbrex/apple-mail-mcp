@@ -79,7 +79,7 @@ Instead, translation happens at search time via `AccountMap` (`index/accounts.py
 The index uses SQLite with FTS5 external content tables:
 
 ```sql
--- Email content cache (schema v5)
+-- Email content cache (schema v6)
 CREATE TABLE emails (
     rowid INTEGER PRIMARY KEY AUTOINCREMENT,
     message_id INTEGER NOT NULL,
@@ -122,6 +122,14 @@ CREATE TABLE sync_state (
     PRIMARY KEY(account, mailbox)
 );
 
+-- Message folders as the last sync left them. A sync lists only the
+-- folders whose modification time or indexed row count has changed.
+CREATE TABLE disk_dirs (
+    path TEXT PRIMARY KEY,
+    mtime_ns INTEGER NOT NULL,
+    indexed INTEGER NOT NULL
+) WITHOUT ROWID;
+
 -- Dead letter queue for `.emlx` parse failures (added v0.3.0).
 -- Populated by the watcher and disk-sync paths so operators can
 -- audit which messages are missing from the index. Cleared on a
@@ -142,7 +150,7 @@ CREATE TABLE failed_index_jobs (
 
 Files that fail to parse during sync or live watching aren't silently dropped — they land in `failed_index_jobs` (above). The schema captures error type, message, and first/last seen timestamps so operators can audit which messages are missing from the index.
 
-- **View counts**: `apple-mail-mcp status` displays `Failed parse: N (.emlx files in DLQ)` when N > 0. Same number is exposed via the `index://status` MCP resource as `failed_jobs_count`.
+- **View counts**: `apple-mail-mcp status` displays `Failed parse: N (.emlx files in DLQ)` when N > 0. Same number is exposed via the `index://status` MCP resource as `failed_jobs_count`. Files passed over without an error, because they are over 25 MB or are not message files, are counted apart: `Skipped: N file(s) not indexed`, `skipped_files_count` in the resource, and `error_type = 'EmlxSkipped'` in the table, with the reason in `error_message`.
 - **Self-healing**: a successful re-parse of the same path automatically clears the DLQ entry. So transient causes (Mail.app mid-write, permissions glitches) resolve on the next watcher tick without operator intervention.
 - **Failure of the DLQ itself** (disk full, DB corrupted): logged at `ERROR` level rather than swallowed. Look for `"DLQ write failed"` in logs.
 
