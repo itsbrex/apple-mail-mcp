@@ -41,7 +41,12 @@ const MailCore = {
 
     normalizeBody(body) {
         // Mail's MIME conversion adds enclosing blank lines and whitespace.
-        return body.replace(/\r\n?/g, "\n")
+        // An unsaved message's text holds one U+FFFC per attachment.
+        // A saved copy with attachments comes back with no-break spaces
+        // and a U+2028 on each blank line.
+        return body.replace(/[\uFFFC\u2028\u2029]/g, "")
+            .replace(/\u00A0/g, " ")
+            .replace(/\r\n?/g, "\n")
             .replace(/[ \t]+\n/g, "\n")
             .replace(/^\n+/, "").replace(/\s+$/, "");
     },
@@ -98,6 +103,25 @@ end fillReply`;
         }
     },
 
+    /**
+     * Whether a saved message lists every attached file. Mail exposes no
+     * attachment readback on the unsaved message, so the saved copy is
+     * the only proof that a file made it into the draft.
+     */
+    hasAttachments(saved, names) {
+        if (!names.length) return true;
+        const nfc = name => String(name).normalize("NFC");
+        const listed = saved.mailAttachments.name().map(nfc);
+        return names.every(name => listed.indexOf(nfc(name)) !== -1);
+    },
+
+    /** Close the compose window of a message whose saved copy is verified. */
+    closeSaved(message) {
+        try {
+            message.close({saving: "no"});
+        } catch (_) {}
+    },
+
     /** Snapshot the scoped Drafts IDs before composing, never outgoing IDs. */
     snapshotDrafts(account) {
         try {
@@ -108,10 +132,17 @@ end fillReply`;
         }
     },
 
-    /** Read back one new, matching saved draft. Ambiguity is not a handle. */
-    findSavedDraft(snapshot, message, inReplyTo) {
+    /**
+     * Read back one new, matching saved draft. Ambiguity is not a handle.
+     * With attachmentNames, Mail first stores a copy without the files and
+     * replaces it (under a new ID) once they are in: only a copy that lists
+     * every file is returned, so a reference then also proves the files.
+     */
+    findSavedDraft(snapshot, message, inReplyTo, attachmentNames) {
         const unknown = {reference: null, threaded: "unconfirmed"};
         if (!snapshot) return unknown;
+        const names = attachmentNames || [];
+        const tries = names.length ? 75 : 10;
         try {
             const subject = message.subject();
             const body = message.content();
@@ -120,19 +151,35 @@ end fillReply`;
                 .map(r => r.address.toLowerCase()).sort().join("\n");
             const props = ["toRecipients", "ccRecipients", "bccRecipients"];
             const expected = props.map(prop => addresses(message, prop));
-            for (let attempt = 0; attempt < 10; attempt++) {
+            for (let attempt = 0; attempt < tries; attempt++) {
                 const ids = snapshot.mailbox.messages.whose({subject: subject}).id()
                     .filter(id => snapshot.ids.indexOf(id) === -1);
-                if (ids.length > 1) return unknown;
-                if (ids.length === 1) {
-                    const id = ids[0];
+                // While Mail swaps the partial copy for the whole one, both
+                // can be listed, or the one read can vanish: each new copy
+                // is checked, and the loop reads again until one is whole.
+                if (ids.length > 1 && !names.length) return unknown;
+                const whole = [];
+                for (const id of ids) {
                     if (!Number.isInteger(id) || id <= 0) return unknown;
                     const saved = snapshot.mailbox.messages.byId(id);
-                    if (MailCore.normalizeBody(saved.content()) !== MailCore.normalizeBody(body) ||
-                        MailCore.senderAddress(saved.sender()) !== sender ||
-                        props.some((prop, i) => addresses(saved, prop) !== expected[i])) {
-                        return unknown;
+                    let matches = false;
+                    let complete = false;
+                    try {
+                        matches = MailCore.normalizeBody(saved.content()) === MailCore.normalizeBody(body) &&
+                            MailCore.senderAddress(saved.sender()) === sender &&
+                            props.every((prop, i) => addresses(saved, prop) === expected[i]);
+                        complete = matches && MailCore.hasAttachments(saved, names);
+                    } catch (error) {
+                        if (!names.length) throw error;
                     }
+                    if (!names.length && !matches) return unknown;
+                    if (complete) whole.push({id: id, saved: saved});
+                }
+                // Two complete copies cannot be told apart: no handle.
+                if (whole.length > 1) return unknown;
+                if (whole.length === 1) {
+                    const id = whole[0].id;
+                    const saved = whole[0].saved;
                     const reference = {
                         account: snapshot.account,
                         mailbox: snapshot.mailbox.name(),
@@ -152,7 +199,7 @@ end fillReply`;
                     }
                     return {reference: reference, threaded: threaded};
                 }
-                if (attempt < 9) delay(0.2);
+                if (attempt < tries - 1) delay(0.2);
             }
         } catch (_) {
             // save() already happened. Never turn readback failure into a retry.

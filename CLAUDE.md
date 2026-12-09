@@ -46,10 +46,10 @@ src/apple_mail_mcp/
 | `get_attachment(id, filename)` | *Deprecated* — use `get_email_attachment()` | message_id, filename |
 | `update_email_status(ids, read?, flagged?)` | **Write.** Mark read/unread, flag/unflag | message_ids (≤10), read, flagged, account, mailbox |
 | `move_email(ids, target_mailbox)` | **Write.** Move / archive / trash; index catches up eventually (writer evicts early, #66) | message_ids (≤10), target_mailbox, account, mailbox |
-| `send_email(to, subject, body, ...)` | **Write.** Draft by default; `confirm=True` sends | to, subject, body, cc, bcc, account, confirm |
-| `create_draft(to, subject, body, ...)` | **Write.** Save an unsent draft | to, subject, body, cc, bcc, account |
-| `reply_email(message_id, body, ...)` | **Write.** Native reply; draft by default | message_id, body, account, mailbox, reply_all, confirm |
-| `reply_draft(message_id, body, ...)` | **Write.** Native reply draft; no send option | message_id, body, account, mailbox, reply_all |
+| `send_email(to, subject, body, ...)` | **Write.** Draft by default; `confirm=True` sends | to, subject, body, cc, bcc, account, confirm, attachments |
+| `create_draft(to, subject, body, ...)` | **Write.** Save an unsent draft | to, subject, body, cc, bcc, account, attachments |
+| `reply_email(message_id, body, ...)` | **Write.** Native reply; draft by default | message_id, body, account, mailbox, reply_all, confirm, attachments |
+| `reply_draft(message_id, body, ...)` | **Write.** Native reply draft; no send option | message_id, body, account, mailbox, reply_all, attachments |
 
 ## MCP Resources (1 total)
 
@@ -723,3 +723,13 @@ not that saving failed. Sends return `draft=null`. Native reply tools scope
 source lookup to account/mailbox and confirm threading only from the saved
 `In-Reply-To` header. Draft-only tools carry non-destructive write hints;
 send-capable tools retain destructive hints even on their default draft path.
+
+A bare recipient address defaults to its best known display name
+(`IndexManager.lookup_sender_names()`: most-used sender name in the index,
+junk/deleted mail and excluded accounts never read); a caller-supplied name always wins.
+`attachments` (absolute paths, ≤10 files, ≤25 MB, no hidden paths or
+`~/Library` app data) are validated by `_validate_attachments()` before any script.
+A hidden compose window drops attached files (Mail 16), so a message with
+attachments is composed in a shown window, saved, and read back with
+`MailCore.findSavedDraft(..., attachmentNames)`; only a saved copy that lists
+every file is confirmed, and a send goes ahead only after that.

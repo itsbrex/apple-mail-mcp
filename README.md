@@ -96,16 +96,22 @@ for the full schema and precedence rules.
 | `get_attachment(message_id, filename)` | *Deprecated* — use `get_email_attachment()` |
 | `update_email_status(message_ids, read?, flagged?)` | Mark read/unread, flag/unflag (≤10 ids) |
 | `move_email(message_ids, target_mailbox)` | Move — Archive, Trash, or any folder (≤10 ids) |
-| `send_email(to, subject, body, cc?, bcc?, confirm?)` | Draft by default; `confirm=True` sends |
-| `create_draft(to, subject, body, cc?, bcc?, account?)` | Save an unsent draft; no send option |
-| `reply_email(message_id, body, account?, mailbox?, reply_all?, confirm?)` | Native reply; draft by default, send only on confirmation |
-| `reply_draft(message_id, body, account?, mailbox?, reply_all?)` | Native reply draft; no send option |
+| `send_email(to, subject, body, cc?, bcc?, confirm?, attachments?)` | Draft by default; `confirm=True` sends |
+| `create_draft(to, subject, body, cc?, bcc?, account?, attachments?)` | Save an unsent draft; no send option |
+| `reply_email(message_id, body, account?, mailbox?, reply_all?, confirm?, attachments?)` | Native reply; draft by default, send only on confirmation |
+| `reply_draft(message_id, body, account?, mailbox?, reply_all?, attachments?)` | Native reply draft; no send option |
 
 Compose recipients accept `Name <address>`; quote names containing commas.
 `create_draft` and `reply_draft` are the preferred draft-only entry points.
 Draft results include a scoped saved-message reference when readback succeeds;
 otherwise `draft_status` is `unconfirmed`. Repeated calls create new drafts.
 `get_email` includes structured `to` and `cc` recipients.
+A bare recipient address is given the display name it most often used as a
+sender in the local index (`Jane Doe <jane@example.com>`); a name you supply
+always wins. All four compose tools take `attachments`: absolute paths of
+local files (at most 10, 25 MB in total). A message with attachments opens
+its compose window for a few seconds, and a send goes ahead only after the
+saved copy lists every file.
 
 ## Performance
 

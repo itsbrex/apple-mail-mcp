@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from dataclasses import dataclass
+from email.utils import parseaddr
 from typing import Any
 
 from .mailbox_resolver import exclusion_clause, resolve_for_search
@@ -679,6 +680,98 @@ def search_attachments(
         }
         for row in cursor
     ]
+
+
+def _clean_display_name(name: str) -> str:
+    """A sender's display name, or "" when it is not usable as one."""
+    name = name.strip().strip("\"'").strip()
+    if (
+        not name
+        or len(name) > 100
+        or "@" in name
+        or any(c in "<>" or ord(c) < 0x20 or ord(c) == 0x7F for c in name)
+    ):
+        return ""
+    return name
+
+
+# A From name is whatever the sender typed, so junk and deleted mail
+# does not get a vote on how a recipient is addressed.
+_UNTRUSTED_SENDER_FOLDERS = frozenset(
+    {
+        "junk",
+        "junk email",
+        "junk e-mail",
+        "spam",
+        "bulk mail",
+        "trash",
+        "bin",
+        "deleted items",
+        "deleted messages",
+    }
+)
+
+
+def lookup_sender_names(
+    conn: sqlite3.Connection,
+    addresses: list[str],
+    exclude_accounts: list[str] | None = None,
+) -> dict[str, str]:
+    """Best known display name for each address, from indexed senders.
+
+    The index stores each sender as it appeared in the From header
+    (``Name <address>``). For every address this returns the name it
+    used most often, the most recent one breaking ties. Addresses that
+    never sent mail, or only ever without a name, are left out, and
+    junk and deleted mail is not counted.
+
+    Args:
+        conn: Database connection
+        addresses: Bare email addresses
+        exclude_accounts: Account UUIDs whose mail must not be read
+
+    Returns:
+        ``{lower-cased address: display name}``
+    """
+    found: dict[str, str] = {}
+    for address in dict.fromkeys(a.strip().lower() for a in addresses):
+        if not address:
+            continue
+        escaped = (
+            address.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        sql = """
+            SELECT e.sender AS sender, e.mailbox AS mailbox,
+                   COUNT(*) AS uses, MAX(e.date_received) AS latest
+            FROM emails e
+            WHERE e.sender LIKE ? ESCAPE '\\'
+        """
+        params: list = [f"%{escaped}%"]
+        sql = add_account_mailbox_filter(
+            sql, params, None, None, exclude_accounts=exclude_accounts
+        )
+        sql += " GROUP BY e.sender, e.mailbox"
+        totals: dict[str, tuple[int, str]] = {}
+        for row in conn.execute(sql, params):
+            folder = (row["mailbox"] or "").rsplit("/", 1)[-1].casefold()
+            if folder in _UNTRUSTED_SENDER_FOLDERS:
+                continue
+            name, parsed = parseaddr(row["sender"] or "")
+            if parsed.lower() != address:
+                continue
+            name = _clean_display_name(name)
+            if not name:
+                continue
+            uses, latest = totals.get(name, (0, ""))
+            totals[name] = (
+                uses + row["uses"],
+                max(latest, row["latest"] or ""),
+            )
+        if totals:
+            found[address] = max(totals, key=lambda n: totals[n])
+    return found
 
 
 def detect_matched_columns(query: str, result: Any) -> str:

@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Attachments on composed mail.** `create_draft`, `send_email`,
+  `reply_draft` and `reply_email` take `attachments`, a list of absolute (or
+  `~`) paths of local files; the CLI twins take a repeatable `--attach`.
+  Paths are checked before Mail is called: readable, non-empty regular
+  files, at most 10 and 25 MB in total, with hidden files and folders and
+  app data in `~/Library` refused (cloud drives there are allowed), which
+  keeps the usual credential locations out of reach. Mail 16 drops
+  files attached to a hidden compose window, so a message with attachments
+  is composed in a shown window, saved, and read back from Drafts. Results
+  list `attachments` and an `attachments_status`; a send goes ahead only
+  after the saved copy lists every file, and otherwise fails with nothing
+  sent.
+- **Friendly recipient names by default.** A bare To/Cc/Bcc address is given
+  the display name it most often used as a sender in the local index,
+  junk and deleted mail not counted
+  (`Jane Doe <jane@example.com>`). A name the caller supplies always wins,
+  an unknown address stays bare, and mail in excluded accounts is never
+  consulted.
+
 - **Outgoing compose workflow (local tickets 01–06).** Recipient display names
   are accepted with strict address validation and JSON-encoded JXA objects;
   quote names containing commas. `create_draft` and `reply_draft` are
