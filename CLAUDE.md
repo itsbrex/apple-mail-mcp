@@ -733,3 +733,27 @@ A hidden compose window drops attached files (Mail 16), so a message with
 attachments is composed in a shown window, saved, and read back with
 `MailCore.findSavedDraft(..., attachmentNames)`; only a saved copy that lists
 every file is confirmed, and a send goes ahead only after that.
+
+<!-- handoff:learnings:begin -->
+## Session Learnings (auto-updated by handoff)
+
+### Implicit Rules
+- Python 3.11+, uv only, ruff 80 columns on src/ and tests/, ty gate; just check mirrors CI; pre-push hook runs it
+- Live test: SMOKE_ACCOUNT="Brian Cresa Internal" just smoke. Config excludes accounts iCloud and Brian Gmail
+- Use trash, never rm. Commit and push only when user asks. Commit style: gitmoji + conventional commits
+- codedb hooks block grep/cat/sed in repo; prefix CODEDB_NO_HOOKS=1 or use codedb tools
+- docs/plans/index.html is generated; never hand-edit
+- Ask user before closing or commenting on upstream PRs
+- User wants replies in very simple words (ELI5 output style)
+
+### Key Decisions
+- Decision: -1743 root cause taken from tccd log (responsible_path outside .app bundle, unable to compute designated requirement), not missing permission for background sessions — Reason: same refusal hit user's own Warp tab and background session
+- Decision: CHANGELOG.md conflict resolved by keeping fork [Unreleased] above upstream 0.5.2 — Reason: fork-only features not released upstream
+- Decision: CLAUDE.md conflict resolved by keeping fork CI row and agent sections, taking upstream #121 Excluded-Account row — Reason: each side changed different facts
+- Decision: tests/test_mcp_registration.py conflict resolved by keeping both sides' tests — Reason: both sides added distinct coverage
+- Decision: upstream test files reformatted to 80 columns — Reason: fork lints tests/, upstream lints src/ only; will recur on each merge
+- Decision: index count drop 115,288 to 73,292 treated as not data loss — Reason: gap equals two excluded accounts (Brian Gmail, iCloud) purged per #90; 117,281 mails still on disk
+- Decision: close #117/#118/#129 only after whole-PR net diff showed every added line present in v0.5.1; branches contrib/perf, contrib/ty-gate, contrib/read-annotations kept on fork — Reason: nothing lost
+- Decision: did not quit Warp for user — Reason: closes user's tabs and running sessions
+
+<!-- handoff:learnings:end -->
