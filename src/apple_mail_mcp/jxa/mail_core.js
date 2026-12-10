@@ -43,11 +43,15 @@ const MailCore = {
         // Mail's MIME conversion adds enclosing blank lines and whitespace.
         // An unsaved message's text holds one U+FFFC per attachment.
         // A saved copy with attachments comes back with no-break spaces
-        // and a U+2028 on each blank line.
-        return body.replace(/[\uFFFC\u2028\u2029]/g, "")
+        // and a U+2028 on each blank line. Setting a body turns a U+2028 or
+        // U+2029 quoted from the original into a newline, so both count as
+        // line breaks, and a run of blank lines counts as one.
+        return body.replace(/\uFFFC/g, "")
+            .replace(/[\u2028\u2029]/g, "\n")
             .replace(/\u00A0/g, " ")
             .replace(/\r\n?/g, "\n")
             .replace(/[ \t]+\n/g, "\n")
+            .replace(/\n{3,}/g, "\n\n")
             .replace(/^\n+/, "").replace(/\s+$/, "");
     },
 
@@ -94,11 +98,14 @@ end fillReply`;
         event.setParamDescriptorForKeyword(args, 0x2d2d2d2d);
         const error = Ref();
         const result = script.executeAppleEventError(event, error);
+        // Mail autosaves an abandoned reply to Drafts, so close it on failure.
         if (!result) {
+            MailCore.closeSaved(message);
             throw new Error("Mail.app could not set the reply body; nothing was sent. Check Drafts before retrying.");
         }
         const actual = ObjC.unwrap(result.stringValue);
         if (MailCore.normalizeBody(actual) !== MailCore.normalizeBody(expected)) {
+            MailCore.closeSaved(message);
             throw new Error("Mail.app did not apply the reply body; nothing was sent. Check Drafts before retrying.");
         }
     },
