@@ -215,6 +215,21 @@ def test_saved_body_comparison_ignores_what_mail_adds_for_attachments():
     )
 
 
+def test_body_comparison_treats_line_separators_as_line_breaks():
+    """Mail turns a quoted U+2028/U+2029 into a newline when it sets a body."""
+    run_js(
+        "const sep = String.fromCharCode(0x2028);"
+        "const para = String.fromCharCode(0x2029);"
+        'const sent = "Jo" + sep + "Principal\\n> next." + sep + "\\n> a"'
+        ' + para + "b";'
+        'const applied = "Jo\\nPrincipal\\n> next.\\n\\n> a\\nb";'
+        "check(MailCore.normalizeBody(sent) === "
+        "MailCore.normalizeBody(applied));"
+        'check(MailCore.normalizeBody("a\\nb") !== '
+        'MailCore.normalizeBody("ab"));'
+    )
+
+
 def test_attachment_names_compare_across_unicode_forms():
     run_js(
         'const name = "caf" + String.fromCharCode(0xE9) + ".txt";'
@@ -275,10 +290,27 @@ check(eventParams[0x736e616d] === "fillreply");
 def test_reply_body_failure_stops_before_save_or_send(result):
     run_js(
         f"resultValue = () => ({result});"
-        "let failure;"
+        "let failure, closedWith;"
+        "outgoing.close = options => {closedWith = options.saving;};"
         'try {MailCore.setReplyBody(outgoing, "Body", "Original");}'
         "catch (error) {failure = String(error);}"
-        'check(failure && failure.indexOf("nothing was sent") !== -1);',
+        'check(failure && failure.indexOf("nothing was sent") !== -1);'
+        # An abandoned reply left open is autosaved to Drafts by Mail.
+        'check(closedWith === "no");',
+        BRIDGE,
+    )
+
+
+def test_reply_body_with_quoted_line_separator_is_accepted():
+    """The original's U+2028 comes back from Mail as a newline."""
+    run_js(
+        "const sep = String.fromCharCode(0x2028);"
+        "resultValue = () => ({stringValue:"
+        ' values[2].split(sep).join("\\n")});'
+        "let closed = false;"
+        "outgoing.close = () => {closed = true;};"
+        'MailCore.setReplyBody(outgoing, "Body", "> Jo" + sep + "Principal");'
+        "check(!closed);",
         BRIDGE,
     )
 
