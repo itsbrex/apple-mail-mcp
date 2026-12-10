@@ -733,45 +733,53 @@ def lookup_sender_names(
     Returns:
         ``{lower-cased address: display name}``
     """
-    found: dict[str, str] = {}
-    for address in dict.fromkeys(a.strip().lower() for a in addresses):
-        if not address:
+    wanted = [
+        a for a in dict.fromkeys(a.strip().lower() for a in addresses) if a
+    ]
+    if not wanted:
+        return {}
+    # One pass over the table for every address: a substring LIKE
+    # cannot use an index, so a query per address is a scan per address.
+    patterns = [
+        "%"
+        + a.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        + "%"
+        for a in wanted
+    ]
+    likes = " OR ".join(["e.sender LIKE ? ESCAPE '\\'"] * len(patterns))
+    sql = f"""
+        SELECT e.sender AS sender, e.mailbox AS mailbox,
+               COUNT(*) AS uses, MAX(e.date_received) AS latest
+        FROM emails e
+        WHERE ({likes})
+    """
+    params: list = list(patterns)
+    sql = add_account_mailbox_filter(
+        sql, params, None, None, exclude_accounts=exclude_accounts
+    )
+    sql += " GROUP BY e.sender, e.mailbox"
+    totals: dict[str, dict[str, tuple[int, str]]] = {a: {} for a in wanted}
+    for row in conn.execute(sql, params):
+        folder = (row["mailbox"] or "").rsplit("/", 1)[-1].casefold()
+        if folder in _UNTRUSTED_SENDER_FOLDERS:
             continue
-        escaped = (
-            address.replace("\\", "\\\\")
-            .replace("%", "\\%")
-            .replace("_", "\\_")
+        name, parsed = parseaddr(row["sender"] or "")
+        names = totals.get(parsed.lower())
+        if names is None:
+            continue
+        name = _clean_display_name(name)
+        if not name:
+            continue
+        uses, latest = names.get(name, (0, ""))
+        names[name] = (
+            uses + row["uses"],
+            max(latest, row["latest"] or ""),
         )
-        sql = """
-            SELECT e.sender AS sender, e.mailbox AS mailbox,
-                   COUNT(*) AS uses, MAX(e.date_received) AS latest
-            FROM emails e
-            WHERE e.sender LIKE ? ESCAPE '\\'
-        """
-        params: list = [f"%{escaped}%"]
-        sql = add_account_mailbox_filter(
-            sql, params, None, None, exclude_accounts=exclude_accounts
-        )
-        sql += " GROUP BY e.sender, e.mailbox"
-        totals: dict[str, tuple[int, str]] = {}
-        for row in conn.execute(sql, params):
-            folder = (row["mailbox"] or "").rsplit("/", 1)[-1].casefold()
-            if folder in _UNTRUSTED_SENDER_FOLDERS:
-                continue
-            name, parsed = parseaddr(row["sender"] or "")
-            if parsed.lower() != address:
-                continue
-            name = _clean_display_name(name)
-            if not name:
-                continue
-            uses, latest = totals.get(name, (0, ""))
-            totals[name] = (
-                uses + row["uses"],
-                max(latest, row["latest"] or ""),
-            )
-        if totals:
-            found[address] = max(totals, key=lambda n: totals[n])
-    return found
+    return {
+        address: max(names, key=lambda n: names[n])
+        for address, names in totals.items()
+        if names
+    }
 
 
 def detect_matched_columns(query: str, result: Any) -> str:
