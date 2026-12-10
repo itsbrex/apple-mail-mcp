@@ -1831,6 +1831,13 @@ class DraftReference(TypedDict):
     message_id: int
 
 
+class OutgoingAttachment(TypedDict):
+    """A local file attached to a composed message."""
+
+    filename: str
+    size: int
+
+
 class SendResult(TypedDict):
     """Outcome of send_email: a saved draft, or a sent message."""
 
@@ -1843,6 +1850,8 @@ class SendResult(TypedDict):
     recipients: dict[str, list[Recipient]]
     draft: DraftReference | None
     draft_status: Literal["confirmed", "unconfirmed", "not_applicable"]
+    attachments: list[OutgoingAttachment]
+    attachments_status: Literal["confirmed", "unconfirmed", "not_applicable"]
 
 
 class ReplyResult(SendResult):
@@ -2224,6 +2233,177 @@ def _parse_recipients(
     return recipients
 
 
+async def _fill_recipient_names(
+    recipients: dict[str, list[Recipient]],
+) -> None:
+    """Give bare recipient addresses their best known display name.
+
+    The name comes from the local index: the display name that address
+    most often used as a sender. A name the caller supplied is never
+    replaced, and an address the index has not seen stays bare. Mail
+    from excluded accounts is never consulted (#90): if any excluded
+    account cannot be resolved the lookup is skipped altogether. This is a
+    convenience, so any failure leaves the recipients as given.
+    """
+    bare = [r for rs in recipients.values() for r in rs if not r["name"]]
+    if not bare:
+        return
+    try:
+        manager = _get_index_manager()
+        if not manager.has_index():
+            return
+        excluded: list[str] = []
+        hidden = set(_excluded_account_names())
+        if hidden:
+            excluded = list(await _excluded_account_uuids())
+            if len(excluded) < len(hidden):
+                # A hidden account the map cannot name (renamed, typo)
+                # could not be filtered out, so read nothing.
+                return
+        names = await asyncio.to_thread(
+            manager.lookup_sender_names,
+            [r["address"] for r in bare],
+            exclude_accounts=excluded,
+        )
+    except Exception as exc:
+        logger.debug("recipient name lookup skipped: %s", exc)
+        return
+    for recipient in bare:
+        name = names.get(recipient["address"].lower())
+        if name:
+            recipient["name"] = name
+
+
+# Outgoing attachments. Counts and sizes raise instead of clamping:
+# silently dropping a file from an email would change its meaning.
+MAX_ATTACHMENTS = 10
+MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024
+# Mail inserts an attachment through the compose window's web view,
+# asynchronously. A hidden window's web view is throttled and saves
+# the message without its files (verified live, Mail 16 / macOS 26),
+# so a message with attachments is composed in a shown window, which
+# is closed again once the saved copy lists every file.
+ATTACHMENT_SETTLE_SECONDS = 2
+
+
+class _AttachmentFile(TypedDict):
+    path: str
+    filename: str
+    size: int
+
+
+# Cloud drives (iCloud Drive, OneDrive, Dropbox, Google Drive) keep
+# ordinary documents under ~/Library; everything else there is app data.
+_LIBRARY_DOCUMENT_ROOTS = frozenset({"mobile documents", "cloudstorage"})
+
+
+def _attachment_off_limits(path: _Path, home: _Path) -> bool:
+    """True for hidden files and folders and for app data in ~/Library.
+
+    Compared case-insensitively: the default macOS volume ignores case
+    and ``resolve()`` keeps the spelling the caller typed, so
+    ``~/library/Keychains`` is the same folder as ``~/Library/Keychains``.
+    """
+    parts = [part.casefold() for part in path.parts]
+    if any(part.startswith(".") for part in parts):
+        return True
+    library = [part.casefold() for part in home.parts] + ["library"]
+    if parts[: len(library)] != library:
+        return False
+    below = parts[len(library) : len(library) + 1]
+    return not below or below[0] not in _LIBRARY_DOCUMENT_ROOTS
+
+
+def _validate_attachments(
+    attachments: list[str] | None,
+) -> list[_AttachmentFile]:
+    """Resolve and vet local files before any script is built.
+
+    Each entry must be an absolute (or ``~``) path to a readable,
+    non-empty regular file. Symlinks are resolved first, so the checks
+    apply to the real file. Hidden files and folders (``~/.ssh``,
+    ``.env`` ...) and app data in ``~/Library`` (cloud drives there
+    are allowed) are refused: this tool can put a file into an email,
+    so the usual credential locations stay out of reach.
+    """
+    if attachments is None:
+        return []
+    if not isinstance(attachments, list):
+        raise ValueError("attachments must be a list of file paths.")
+    home = _Path.home().resolve()
+    files: list[_AttachmentFile] = []
+    seen: set[str] = set()
+    names: set[str] = set()
+    for raw in attachments:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("attachments: each entry must be a file path.")
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
+            raise ValueError(f"attachments: invalid path {raw!r}.")
+        candidate = _Path(raw).expanduser()
+        if not candidate.is_absolute():
+            raise ValueError(
+                f"attachments: {raw!r} must be an absolute path"
+                " (or start with ~)."
+            )
+        try:
+            path = candidate.resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise ValueError(f"attachments: file not found: {raw!r}.") from None
+        if not path.is_file():
+            raise ValueError(f"attachments: {raw!r} is not a regular file.")
+        if _attachment_off_limits(path, home):
+            raise ValueError(
+                f"attachments: {raw!r} is in a hidden or system location"
+                " and cannot be attached."
+            )
+        if not os.access(path, os.R_OK):
+            raise ValueError(f"attachments: {raw!r} is not readable.")
+        size = path.stat().st_size
+        if size == 0:
+            raise ValueError(f"attachments: {raw!r} is empty.")
+        if str(path) in seen:
+            continue
+        seen.add(str(path))
+        if path.name.casefold() in names:
+            raise ValueError(
+                f"attachments: two files are named {path.name!r}; rename one."
+            )
+        names.add(path.name.casefold())
+        files.append({"path": str(path), "filename": path.name, "size": size})
+    if len(files) > MAX_ATTACHMENTS:
+        raise ValueError(
+            f"Too many attachments ({len(files)}); at most"
+            f" {MAX_ATTACHMENTS} per message."
+        )
+    total = sum(f["size"] for f in files)
+    if total > MAX_ATTACHMENT_TOTAL_BYTES:
+        raise ValueError(
+            f"Attachments total {total} bytes; the limit is"
+            f" {MAX_ATTACHMENT_TOTAL_BYTES} bytes per message."
+        )
+    return files
+
+
+def _attach_statements(files: list[_AttachmentFile]) -> str:
+    """Statements that attach files to msg, then let Mail load them."""
+    if not files:
+        return ""
+    paths = json.dumps([f["path"] for f in files])
+    return (
+        f"for (const p of {paths}) {{\n"
+        "    msg.content.attachments.push(\n"
+        "        Mail.Attachment({fileName: Path(p)}));\n"
+        "}\n"
+        f"delay({ATTACHMENT_SETTLE_SECONDS});"
+    )
+
+
+def _attachment_summary(files: list[_AttachmentFile]) -> str:
+    return json.dumps(
+        [{"filename": f["filename"], "size": f["size"]} for f in files]
+    )
+
+
 @mcp.tool(
     annotations={
         "readOnlyHint": False,
@@ -2240,6 +2420,7 @@ async def send_email(
     bcc: list[str] | None = None,
     account: str | None = None,
     confirm: bool = False,
+    attachments: list[str] | None = None,
 ) -> SendResult:
     """
     Compose an email. Saves a draft by default; sends only with confirm=True.
@@ -2257,7 +2438,10 @@ async def send_email(
 
     Args:
         to: Recipient addresses (at least one), bare or Name <address>.
-            Quote display names containing commas.
+            Quote display names containing commas. A bare address is
+            given the display name it most often used as a sender in
+            the local index, when one is known; ``recipients`` in the
+            result shows the names used.
         subject: Subject line.
         body: Plain-text body.
         cc: CC addresses (optional).
@@ -2265,10 +2449,20 @@ async def send_email(
         account: Account to send from (default: configured default
             account). The account's primary address is the sender.
         confirm: False = save as draft (default). True = send now.
+        attachments: Local files to attach: absolute (or ~) paths to
+            readable regular files, at most 10 and 25 MB in total.
+            Hidden files/folders and ~/Library are refused.
 
     Returns:
         ``{"status": "draft" | "sent", "account", "to", "cc", "bcc",
-        "subject", "recipients", "draft", "draft_status"}``.
+        "subject", "recipients", "draft", "draft_status", "attachments",
+        "attachments_status"}``. ``attachments`` lists
+        ``{filename, size}`` for each attached file.
+        ``attachments_status`` is "confirmed" when the saved draft
+        lists them. The readback waits about 15 seconds; "unconfirmed"
+        means it ran out (a slow server-stored Drafts folder): the
+        compose window stays open, with confirm=True nothing is sent,
+        and Drafts should be checked before retrying.
 
     Example:
         >>> send_email(["a@example.com"], "Hi", "Body")  # draft
@@ -2276,7 +2470,9 @@ async def send_email(
     """
     _ensure_writable()
 
-    return await _compose_email(to, subject, body, cc, bcc, account, confirm)
+    return await _compose_email(
+        to, subject, body, cc, bcc, account, confirm, attachments
+    )
 
 
 @mcp.tool(
@@ -2294,32 +2490,82 @@ async def create_draft(
     cc: list[str] | None = None,
     bcc: list[str] | None = None,
     account: str | None = None,
+    attachments: list[str] | None = None,
 ) -> SendResult:
-    """Save an unsent draft, without a compose window or send capability.
+    """Save an unsent draft; there is no send capability.
+
+    No compose window is shown unless attachments are given.
 
     Recipient strings accept bare addresses or ``Name <address>``. Quote
-    names containing commas. Draft creation changes mail and is blocked
-    in read-only mode. The watcher indexes it if Drafts is included.
-    Repeated calls create separate drafts; this is not idempotent.
+    names containing commas. A bare address is given the display name it
+    most often used as a sender in the local index, when one is known.
+    attachments takes absolute (or ~) paths of local files (at most 10,
+    25 MB in total; hidden files/folders and app data in ~/Library are
+    refused). The
+    result lists them with attachments_status "confirmed" once the saved
+    draft shows them; "unconfirmed" means the readback (about 15
+    seconds) ran out, so check Drafts instead of retrying.
+    Draft creation changes mail and is blocked in read-only mode. The
+    watcher indexes it if Drafts is included. Repeated calls create
+    separate drafts; this is not idempotent.
     """
     _ensure_writable()
-    return await _compose_email(to, subject, body, cc, bcc, account, False)
+    return await _compose_email(
+        to, subject, body, cc, bcc, account, False, attachments
+    )
 
 
-def _compose_action(confirm: bool, *, reply: bool = False) -> tuple[str, str]:
-    """The draft script cannot contain a transmission instruction."""
+def _compose_action(
+    confirm: bool,
+    *,
+    reply: bool = False,
+    files: list[_AttachmentFile] | None = None,
+) -> tuple[str, str]:
+    """The draft script cannot contain a transmission instruction.
+
+    The statements define draftInfo and attachmentsStatus. With
+    attachments the message is saved and read back first, in both
+    modes: a draft is confirmed from the saved copy, and a send goes
+    ahead only once that copy lists every file.
+    """
+    parent = "inReplyTo" if reply else "null"
+    if not files:
+        none = f"const attachmentsStatus = {json.dumps('not_applicable')};"
+        if confirm:
+            return "sent", (
+                "const ok = msg.send();\n"
+                "if (!ok)\n"
+                '    throw new Error("Mail.app refused to send the message");\n'
+                "const draftInfo =\n"
+                '    {reference: null, threaded: "unconfirmed"};\n' + none
+            )
+        return "draft", (
+            "msg.save();\n"
+            "const draftInfo = MailCore.findSavedDraft("
+            f"beforeDrafts, msg, {parent});\n" + none
+        )
+    names = json.dumps([f["filename"] for f in files])
+    saved = (
+        "msg.save();\n"
+        "const savedInfo = MailCore.findSavedDraft("
+        f"beforeDrafts, msg, {parent}, {names});\n"
+        "const attachmentsStatus = savedInfo.reference\n"
+        '    ? "confirmed" : "unconfirmed";\n'
+    )
     if confirm:
-        return "sent", (
+        return "sent", saved + (
+            'if (attachmentsStatus !== "confirmed")\n'
+            "    throw new Error(\n"
+            '        "Mail.app did not confirm the attachments; nothing was"\n'
+            '        + " sent. The message is open in Mail.app.");\n'
             "const ok = msg.send();\n"
             "if (!ok)\n"
             '    throw new Error("Mail.app refused to send the message");\n'
             'const draftInfo = {reference: null, threaded: "unconfirmed"};'
         )
-    parent = "inReplyTo" if reply else "null"
-    return "draft", (
-        "msg.save();\n"
-        "const draftInfo = MailCore.findSavedDraft("
-        f"beforeDrafts, msg, {parent});"
+    return "draft", saved + (
+        "const draftInfo = savedInfo;\n"
+        'if (attachmentsStatus === "confirmed") MailCore.closeSaved(msg);'
     )
 
 
@@ -2331,6 +2577,7 @@ async def _compose_email(
     bcc: list[str] | None,
     account: str | None,
     confirm: bool,
+    attachments: list[str] | None = None,
 ) -> SendResult:
     # Validation first: nothing below may run on malformed input.
     if not isinstance(subject, str):
@@ -2357,12 +2604,14 @@ async def _compose_email(
             f"Too many recipients ({total}); at most {MAX_WRITE_BATCH} "
             "across to/cc/bcc per call."
         )
+    files = _validate_attachments(attachments)
 
     if _hidden_account(account):
         raise ValueError(f"Account {account!r} not found.")
     resolved_account = await _resolve_visible_account(account)
     if resolved_account is None and _excluded_account_names():
         raise ValueError("No visible account available.")
+    await _fill_recipient_names(recipients)
 
     # The draft/send decision is made HERE, in Python: the draft script
     # contains no send() call at all, so no content or runtime state
@@ -2373,9 +2622,12 @@ async def _compose_email(
     # account's Drafts mailbox without a compose window popping up
     # (verified live on Mail 16.0 / macOS 26.6; for a server-stored
     # Drafts folder it can take a few seconds to show in the mailbox).
-    status, action = _compose_action(confirm)
+    status, action = _compose_action(confirm, files=files)
+    attach = _attach_statements(files)
     snapshot = (
-        "" if confirm else "const beforeDrafts = MailCore.snapshotDrafts(acct);"
+        ""
+        if confirm and not files
+        else "const beforeDrafts = MailCore.snapshotDrafts(acct);"
     )
     script = f"""
 const acct = MailCore.getAccount({json.dumps(resolved_account)});
@@ -2389,7 +2641,7 @@ const sender = fullName ? fullName + " <" + addr + ">" : addr;
 const msg = Mail.OutgoingMessage({{
     subject: {json.dumps(subject)},
     content: {json.dumps(body)},
-    visible: false,
+    visible: {json.dumps(bool(files))},
     sender: sender,
 }});
 Mail.outgoingMessages.push(msg);
@@ -2406,6 +2658,7 @@ for (const a of {json.dumps(recipients["bcc"])}) {{
     msg.bccRecipients.push(Mail.BccRecipient(props));
 }}
 MailCore.assertSenderAccount(msg, acct);
+{attach}
 {action}
 JSON.stringify({{
     status: {json.dumps(status)},
@@ -2418,6 +2671,8 @@ JSON.stringify({{
     draft_status: {json.dumps("not_applicable") if confirm else "null"} ||
         (draftInfo.reference ? "confirmed" : "unconfirmed"),
     subject: {json.dumps(subject)},
+    attachments: {_attachment_summary(files)},
+    attachments_status: attachmentsStatus,
 }});
 """
     try:
@@ -2460,6 +2715,7 @@ async def reply_email(
     mailbox: str | None = None,
     reply_all: bool = False,
     confirm: bool = False,
+    attachments: list[str] | None = None,
 ) -> ReplyResult:
     """Reply using Mail's native recipients and threading headers.
 
@@ -2470,11 +2726,17 @@ async def reply_email(
     This never searches other accounts or sends an existing draft.
     threaded is true only when the saved In-Reply-To header was verified;
     a send result cannot prove recipient delivery or threading. The watcher
-    indexes the new mail if its mailbox is included.
+    indexes the new mail if its mailbox is included. attachments takes
+    absolute (or ~) paths of local files to add (at most 10, 25 MB in
+    total; hidden files/folders and app data in ~/Library are refused);
+    the original's
+    own attachments are not carried over. attachments_status is
+    "confirmed" once the saved draft lists them; "unconfirmed" means the
+    readback (about 15 seconds) ran out, and nothing is sent then.
     """
     _ensure_writable()
     return await _reply_email(
-        message_id, body, account, mailbox, reply_all, confirm
+        message_id, body, account, mailbox, reply_all, confirm, attachments
     )
 
 
@@ -2492,6 +2754,7 @@ async def reply_draft(
     account: str | None = None,
     mailbox: str | None = None,
     reply_all: bool = False,
+    attachments: list[str] | None = None,
 ) -> ReplyResult:
     """Save a native reply draft with no send capability.
 
@@ -2499,10 +2762,15 @@ async def reply_draft(
     reply_all asks Mail to derive recipients, excluding the sender's own
     addresses. Blocked in read-only mode. The watcher indexes the draft
     only if its mailbox is included. Repeated calls create separate drafts.
+    attachments takes absolute (or ~) paths of local files to add (at most
+    10, 25 MB in total; hidden files/folders and app data in ~/Library
+    are refused).
+    attachments_status is "confirmed" once the saved draft lists them;
+    "unconfirmed" means the readback (about 15 seconds) ran out.
     """
     _ensure_writable()
     return await _reply_email(
-        message_id, body, account, mailbox, reply_all, False
+        message_id, body, account, mailbox, reply_all, False, attachments
     )
 
 
@@ -2513,6 +2781,7 @@ async def _reply_email(
     mailbox: str | None,
     reply_all: bool,
     confirm: bool,
+    attachments: list[str] | None = None,
 ) -> ReplyResult:
     if type(message_id) is not int or message_id <= 0:
         raise ValueError("message_id must be a positive integer Mail ID.")
@@ -2520,6 +2789,7 @@ async def _reply_email(
         raise ValueError("body must be a string.")
     if not isinstance(reply_all, bool) or not isinstance(confirm, bool):
         raise ValueError("reply_all and confirm must be booleans.")
+    files = _validate_attachments(attachments)
     if _hidden_account(account):
         raise ValueError(f"Message {message_id} not found.")
     resolved_account = await _resolve_visible_account(account)
@@ -2531,9 +2801,15 @@ async def _reply_email(
         account_var="acct",
         mailbox_var="sourceMailbox",
     )
-    status, action = _compose_action(confirm, reply=True)
+    status, action = _compose_action(confirm, reply=True, files=files)
+    attach = _attach_statements(files)
+    if files:
+        # Only a shown reply window keeps its attachments (see above).
+        attach = "msg.visible = true;\n" + attach
     snapshot = (
-        "" if confirm else "const beforeDrafts = MailCore.snapshotDrafts(acct);"
+        ""
+        if confirm and not files
+        else "const beforeDrafts = MailCore.snapshotDrafts(acct);"
     )
     script = f"""
 {setup}
@@ -2570,6 +2846,7 @@ if (total === 0 || total > {MAX_WRITE_BATCH}) {{
         : "Too many recipients for reply");
 }}
 const subject = msg.subject();
+{attach}
 {action}
 JSON.stringify({{
     status: {json.dumps(status)},
@@ -2584,6 +2861,8 @@ JSON.stringify({{
     draft: draftInfo.reference,
     draft_status: {json.dumps("not_applicable") if confirm else "null"} ||
         (draftInfo.reference ? "confirmed" : "unconfirmed"),
+    attachments: {_attachment_summary(files)},
+    attachments_status: attachmentsStatus,
 }});
 """
     try:

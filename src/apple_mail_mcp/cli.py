@@ -931,6 +931,7 @@ Filters: all, unread, flagged, today, last_7_days
 !apple-mail-mcp mark <message_id> --read     # --unread, --flag, --unflag
 !apple-mail-mcp move <message_id> --to Trash # or Archive, Work/Projects
 !apple-mail-mcp send --to a@b.com -s "Subj" -b "Body"   # saves a DRAFT
+!apple-mail-mcp draft --to a@b.com -s "Subj" -b "Body" --attach /path/file.pdf
 !apple-mail-mcp send ... --confirm           # sends — only on approval
 ```
 
@@ -1269,6 +1270,12 @@ def cli_send(
             help="Actually send. Without it a draft is saved.",
         ),
     ] = False,
+    attach: Annotated[
+        list[str] | None,
+        cyclopts.Parameter(
+            name=["--attach"], help="File to attach (repeatable)"
+        ),
+    ] = None,
 ) -> None:
     """Compose an email: draft by default, send with --confirm (JSON)."""
     from .server import send_email
@@ -1286,6 +1293,7 @@ def cli_send(
                 bcc=bcc,
                 account=account,
                 confirm=confirm,
+                attachments=attach,
             )
         )
         _print_json(result)
@@ -1326,6 +1334,12 @@ def cli_draft(
             name=["--account", "-a"], help="Account to send from"
         ),
     ] = None,
+    attach: Annotated[
+        list[str] | None,
+        cyclopts.Parameter(
+            name=["--attach"], help="File to attach (repeatable)"
+        ),
+    ] = None,
 ) -> None:
     """Save an unsent draft with no send capability (JSON)."""
     from .server import create_draft
@@ -1342,6 +1356,7 @@ def cli_draft(
                 cc=cc,
                 bcc=bcc,
                 account=account,
+                attachments=attach,
             )
         )
         _print_json(result)
@@ -1381,6 +1396,12 @@ def cli_reply(
             name=["--confirm"], help="Send the newly composed reply"
         ),
     ] = False,
+    attach: Annotated[
+        list[str] | None,
+        cyclopts.Parameter(
+            name=["--attach"], help="File to attach (repeatable)"
+        ),
+    ] = None,
 ) -> None:
     """Create a native reply: draft by default, send with --confirm (JSON)."""
     from .server import reply_email
@@ -1396,6 +1417,7 @@ def cli_reply(
                 mailbox=mailbox,
                 reply_all=reply_all,
                 confirm=confirm,
+                attachments=attach,
             )
         )
         _print_json(result)
@@ -1429,6 +1451,12 @@ def cli_reply_draft(
             name=["--reply-all"], help="Reply to all recipients"
         ),
     ] = False,
+    attach: Annotated[
+        list[str] | None,
+        cyclopts.Parameter(
+            name=["--attach"], help="File to attach (repeatable)"
+        ),
+    ] = None,
 ) -> None:
     """Save a native reply draft with no send capability (JSON)."""
     from .server import reply_draft
@@ -1443,6 +1471,7 @@ def cli_reply_draft(
                 account=account,
                 mailbox=mailbox,
                 reply_all=reply_all,
+                attachments=attach,
             )
         )
         _print_json(result)

@@ -127,6 +127,105 @@ def test_missing_headers_keep_reference_without_claiming_threading():
     )
 
 
+ATTACHED = r"""
+function attached(base, names) {
+    base.mailAttachments = {name: () => names};
+    return base;
+}
+const partial = attached(message(99, "\nBody \r\n", ""), []);
+const whole = attached(message(100, "\nBody \r\n", ""), ["Card.png"]);
+let reads = 0;
+snapshot.mailbox.messages = {
+    whose: () => ({id: () => listing(reads++)}),
+    byId: id => (id === 100 ? whole : partial),
+};
+"""
+
+
+def test_attachment_readback_waits_for_the_whole_copy():
+    """Mail stores a copy without the files first, then replaces it."""
+    run_js(
+        "const result = MailCore.findSavedDraft("
+        'snapshot, outgoing, null, ["Card.png"]);'
+        "check(result.reference.message_id === 100);"
+        "check(reads === 3);",
+        ATTACHED
+        + "const listing = n => n < 2 ? [99] : n === 2 ? [99, 100] : [100];",
+    )
+
+
+@pytest.mark.parametrize(
+    "listing",
+    ["() => [99]", "() => []"],
+)
+def test_attachment_readback_never_returns_a_copy_without_the_files(listing):
+    run_js(
+        "const result = MailCore.findSavedDraft("
+        'snapshot, outgoing, null, ["Card.png"]);'
+        "check(result.reference === null);"
+        "check(reads === 75);",
+        ATTACHED + f"const listing = {listing};",
+    )
+
+
+def test_attachment_readback_picks_the_whole_copy_beside_a_partial_one():
+    """A partial copy that lingers must not hide the complete one."""
+    run_js(
+        "const result = MailCore.findSavedDraft("
+        'snapshot, outgoing, null, ["Card.png"]);'
+        "check(result.reference.message_id === 100);"
+        "check(reads === 1);",
+        ATTACHED + "const listing = () => [99, 100];",
+    )
+
+
+def test_attachment_readback_refuses_two_complete_copies():
+    run_js(
+        "const result = MailCore.findSavedDraft("
+        'snapshot, outgoing, null, ["Card.png"]);'
+        "check(result.reference === null);",
+        ATTACHED
+        + "const listing = () => [100, 101];"
+        + "snapshot.mailbox.messages.byId = () => whole;",
+    )
+
+
+def test_attachment_readback_survives_a_copy_that_vanishes_mid_read():
+    run_js(
+        "const result = MailCore.findSavedDraft("
+        'snapshot, outgoing, null, ["Card.png"]);'
+        "check(result.reference.message_id === 100);",
+        ATTACHED
+        + "const listing = n => n < 2 ? [99] : [100];"
+        + 'partial.content = () => {throw Error("gone");};',
+    )
+
+
+def test_saved_body_comparison_ignores_what_mail_adds_for_attachments():
+    """U+FFFC per attachment, U+2028 on blank lines, no-break spaces."""
+    run_js(
+        "const mark = String.fromCharCode(0xFFFC);"
+        "const sep = String.fromCharCode(0x2028);"
+        "const nbsp = String.fromCharCode(0xA0);"
+        'const unsaved = mark + "Hi there\\n\\nBye " + mark;'
+        'const stored = "\\nHi" + nbsp + "there\\n" + sep + "\\nBye \\n";'
+        "check(MailCore.normalizeBody(unsaved) === "
+        "MailCore.normalizeBody(stored));"
+        'check(MailCore.normalizeBody(stored) === "Hi there\\n\\nBye");'
+    )
+
+
+def test_attachment_names_compare_across_unicode_forms():
+    run_js(
+        'const name = "caf" + String.fromCharCode(0xE9) + ".txt";'
+        'const listed = [name.normalize("NFD")];'
+        "const stored = {mailAttachments: {name: () => listed}};"
+        "check(MailCore.hasAttachments(stored, [name]));"
+        'check(!MailCore.hasAttachments(stored, [name, "other.txt"]));'
+        "check(MailCore.hasAttachments({}, []));"
+    )
+
+
 BRIDGE = r"""
 let sourceText, eventParams, values = [];
 ObjC.import = () => {};

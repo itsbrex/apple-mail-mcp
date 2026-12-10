@@ -1087,6 +1087,27 @@ class IndexManager:
             offset=offset,
         )
 
+    def lookup_sender_names(
+        self,
+        addresses: list[str],
+        exclude_accounts: list[str] | None = None,
+    ) -> dict[str, str]:
+        """Best known display name per address, from indexed senders.
+
+        Args:
+            addresses: Bare email addresses
+            exclude_accounts: Account UUIDs whose mail must not be read
+
+        Returns:
+            ``{lower-cased address: display name}``; unknown addresses
+            are left out
+        """
+        from .search import lookup_sender_names as _lookup_sender_names
+
+        return _lookup_sender_names(
+            self._get_conn(), addresses, exclude_accounts=exclude_accounts
+        )
+
     def get_email_attachments(
         self,
         message_id: int,

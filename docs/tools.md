@@ -16,10 +16,10 @@ Apple Mail MCP provides **14 MCP tools** — a consolidated API designed for AI 
 | `get_attachment()` | *Deprecated* — use `get_email_attachment()` | `message_id`, `filename`, `account?`, `mailbox?` |
 | `update_email_status()` | **Write.** Mark read/unread, flag/unflag | `message_ids`, `read?`, `flagged?`, `account?`, `mailbox?` |
 | `move_email()` | **Write.** Move / archive / trash | `message_ids`, `target_mailbox`, `account?`, `mailbox?` |
-| `send_email()` | **Write.** Draft by default; send with `confirm` | `to`, `subject`, `body`, `cc?`, `bcc?`, `account?`, `confirm?` |
-| `create_draft(to, subject, body, ...)` | **Write.** Save an unsent draft | to, subject, body, cc, bcc, account |
-| `reply_email(message_id, body, ...)` | **Write.** Native reply; draft by default | message_id, body, account, mailbox, reply_all, confirm |
-| `reply_draft(message_id, body, ...)` | **Write.** Native reply draft; no send option | message_id, body, account, mailbox, reply_all |
+| `send_email()` | **Write.** Draft by default; send with `confirm` | `to`, `subject`, `body`, `cc?`, `bcc?`, `account?`, `confirm?`, `attachments?` |
+| `create_draft(to, subject, body, ...)` | **Write.** Save an unsent draft | to, subject, body, cc, bcc, account, attachments |
+| `reply_email(message_id, body, ...)` | **Write.** Native reply; draft by default | message_id, body, account, mailbox, reply_all, confirm, attachments |
+| `reply_draft(message_id, body, ...)` | **Write.** Native reply draft; no send option | message_id, body, account, mailbox, reply_all, attachments |
 
 ### Tool annotations
 
@@ -353,16 +353,44 @@ rejected; Mail must retain a sender address belonging to the selected account.
 | `bcc` | `list[string]?` | `None` | BCC addresses |
 | `account` | `string?` | env default | Account to send from (its primary address is the sender) |
 | `confirm` | `bool` | `False` | `False` saves a draft in Mail.app; `True` sends now |
+| `attachments` | `list[string]?` | `None` | Absolute (or `~`) paths of local files to attach |
 
 Recipients may be bare addresses or `Name <address>` strings. Names containing
 commas must be quoted, for example `'"Doe, Jane" <jane@example.com>'`.
+
+**Friendly names by default.** A bare address is given the display name it
+most often used as a sender in the local index (junk and deleted mail not
+counted), the most recent one breaking ties, so `jane@example.com` is addressed as `Jane Doe <jane@example.com>`.
+A name you supply always wins, an address the index has never seen as a
+sender stays bare, and mail in excluded accounts is never consulted. The
+names used are in `recipients`; `to`/`cc`/`bcc` stay bare addresses.
+
+**Attachments.** Each entry is an absolute (or `~`) path to a readable,
+non-empty regular file: at most 10 files and 25 MB in total, with distinct
+file names. Symlinks are resolved first. Hidden files and folders (`~/.ssh`,
+`.env`, …) and app data in `~/Library` are refused, which keeps the usual
+credential locations out of reach; cloud drives stored there (iCloud Drive,
+OneDrive, Dropbox, Google Drive) are allowed. Every check runs before Mail
+is called.
+
+Mail drops files attached to a hidden compose window, so a message with
+attachments is composed in a **shown** window (in the background, for a few
+seconds). The message is saved and read back from Drafts: `attachments_status`
+is `confirmed` when the saved copy lists every file, and the window is then
+closed. With `confirm=True` the send goes ahead **only** after that check;
+otherwise the call fails with "nothing was sent" and the message stays open
+in Mail. `unconfirmed` on a draft means the readback (about 15 seconds)
+ran out, which a slow server-stored Drafts folder can cause: the window
+is left open for you to check, and retrying would create a second draft.
 Each list entry contains exactly one recipient. At most 10 recipients across
 To/Cc/Bcc; malformed addresses, control characters and ambiguous lists fail
 before Mail is called.
 
 **Returns:** `status`, `account`, bare-address `to`/`cc`/`bcc`, `subject`,
 structured `recipients: {to: [{name, address}], cc: [...], bcc: [...]}`,
-`draft`, and `draft_status`.
+`draft`, `draft_status`, `attachments: [{filename, size}]` and
+`attachments_status` (`confirmed`, `unconfirmed`, or `not_applicable` when
+nothing was attached).
 
 When uniquely identified after save, `draft` is
 `{"account": "Work", "mailbox": "Drafts", "message_id": 12345}` and
@@ -393,7 +421,8 @@ Same recipient, subject, body and account arguments and return shape as
 `send_email`, with **no `confirm` parameter**. Always saves a draft. Its
 script contains no send instruction. Read-only mode still blocks it.
 CLI: `apple-mail-mcp draft --to 'Name <a@example.com>' -s Hi -b -` reads
-the body from stdin.
+the body from stdin; `--attach /path/to/file` (repeatable) attaches files.
+`send`, `reply` and `reply-draft` take `--attach` too.
 
 ## `reply_draft()` and `reply_email()`
 
@@ -411,6 +440,7 @@ saving or sending. HTML formatting and original attachments are not copied.
 | `mailbox` | `string?` | configured default (`INBOX`) | Source mailbox |
 | `reply_all` | `bool` | `False` | Let Mail derive all reply recipients |
 | `confirm` | `bool` | `False` | **`reply_email` only:** send this new reply |
+| `attachments` | `list[string]?` | `None` | Local files to add, as for `send_email` (the original's attachments are not carried over) |
 
 Source identity is scoped to account/mailbox; these tools never search a
 different account when lookup fails. `reply_draft` has no send option.
